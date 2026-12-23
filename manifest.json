@@ -1,0 +1,57 @@
+{
+  "manifest_version": 3,
+  "name": "PaneBox — 极简分屏网页容器",
+  "short_name": "PaneBox",
+  "version": "1.0.0",
+  "description": "极简无干扰分屏网页容器：纯净独立窗口隐藏地址与书签栏，保留系统任务栏，支持无限多开、五区拖拽分屏、零刷新保活与 LRU 自动内存休眠。",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "PaneBox 极简分屏网页容器",
+    "default_popup": "src/popup/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "src/background/service-worker.js",
+    "type": "module"
+  },
+  "permissions": [
+    "tabs",
+    "storage",
+    "declarativeNetRequest",
+    "contextMenus"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "unblock_frames",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  },
+  "commands": {
+    "open-workspace": {
+      "suggested_key": {
+        "default": "Alt+Shift+P"
+      },
+      "description": "打开或切换到 PaneBox 纯净容器窗口"
+    },
+    "absorb-current-tab": {
+      "suggested_key": {
+        "default": "Alt+Shift+S"
+      },
+      "description": "将当前标签页一键吸入 PaneBox 容器"
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "panebox",
+  "version": "1.0.0",
+  "description": "极简分屏网页容器浏览器插件：无地址栏纯净窗口、无限多开、五区拖拽分屏、零刷新保活与自动内存治理。",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests",
+    "check": "node scripts/check-syntax.mjs",
+    "pack": "node scripts/pack.mjs"
+  },
+  "license": "MIT"
+}
