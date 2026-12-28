@@ -45,6 +45,18 @@
     return label && label.length <= 48 ? label : '';
   }
 
+  const SAVE_ACTION_RE = /^(保存|保存并退出|保存并关闭|保存并返回|保存草稿|发布|保存并发布|提交|确认保存|完成编辑|更新|save|save&exit|publish|submit)$/i;
+
+  function isSaveActionTarget(target) {
+    if (!target || typeof target.closest !== 'function') return false;
+    const btn = target.closest('button, a, [role="button"], [role="menuitem"]');
+    if (!btn) return false;
+    const txt = cleanLabel(btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '');
+    // 兼容 Ant Design 两字中文按钮自动插入空格（如 "保 存"、"发 布"）
+    const compact = txt.replace(/\s+/g, '');
+    return Boolean(compact && compact.length <= 12 && SAVE_ACTION_RE.test(compact));
+  }
+
   function recordUserAction(e) {
     // 严格要求真实用户物理手势，绝不响应脚本合成事件
     if (e && e.isTrusted === false) return;
@@ -52,6 +64,11 @@
     lastUserActionAt = now;
     const label = extractClickedLabel(e?.target);
     if (label) lastClickedLabel = label;
+
+    // 捕获保存/发布按钮点击（仅在 click 时上报，避免 pointerdown 误触取消）
+    if (e?.type === 'click' && isSaveActionTarget(e.target)) {
+      postToContainer('PAGE_SAVED', { label: lastClickedLabel, url: window.location.href });
+    }
 
     // 无论点击发生在顶层面板 iframe 还是内嵌子 iframe（如中国式报表 Pro 弹窗），均向容器上报真实交互凭证
     if (now - lastInteractReportAt > 100) {
@@ -67,6 +84,10 @@
   document.addEventListener('click', recordUserAction, true);
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') recordUserAction(e);
+    // 捕获编辑器常用的 Ctrl+S / Cmd+S 保存快捷键
+    if (e.isTrusted !== false && (e.ctrlKey || e.metaKey) && String(e.key).toLowerCase() === 's') {
+      postToContainer('PAGE_SAVED', { label: 'Ctrl+S', url: window.location.href });
+    }
   }, true);
 
   function isResourceIdSeg(seg) {

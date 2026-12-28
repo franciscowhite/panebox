@@ -1225,10 +1225,17 @@ function openPageInWorkspace(wsId, pageId, targetPaneId = null, options = {}) {
     }
   });
 
-  if (shouldAutoReset) {
+  // 若该页面存在子页保存触发的脏标记，切回时自动刷新一次以立刻看到最新保存效果（平时无保存则 0 刷新秒切）
+  const wasDirty = iframeManager.consumePageDirty(pageId);
+  const foundTarget = wasDirty ? store.findPageById(pageId) : null;
+
+  if (shouldAutoReset || wasDirty) {
     iframeManager.markSplitCooldown(pageId, 2600);
     iframeManager.reloadPage(pageId);
     refreshNavDriftUI();
+    if (wasDirty && foundTarget) {
+      showToast(`检测到子页已保存，已自动刷新「${cleanPageTitle(foundTarget.page.title)}」`);
+    }
   }
 }
 
@@ -1732,6 +1739,18 @@ function deletePage(pageId, fallbackPageId = null) {
       dws.activePaneId = panesUsingDeleted[0].id;
     }
   });
+
+  // 若关闭子页后自动回到父看板，且父看板已被子页保存标脏，立刻自动刷新一次父看板！
+  const afterWs = store.getActiveWorkspace();
+  const activePane = afterWs ? findPane(afterWs.layout, afterWs.activePaneId) : null;
+  if (activePane?.pageId && iframeManager.consumePageDirty(activePane.pageId)) {
+    const parentPage = afterWs.pages.find((p) => p.id === activePane.pageId);
+    iframeManager.markSplitCooldown(activePane.pageId, 2600);
+    iframeManager.reloadPage(activePane.pageId);
+    if (parentPage) {
+      showToast(`检测到子页已保存，已自动刷新「${cleanPageTitle(parentPage.title)}」`);
+    }
+  }
 }
 
 function deleteWorkspace(wsId) {
@@ -1799,9 +1818,48 @@ function runAutoArchiveExpiredTempPages() {
  */
 function autoSplitFromSourcePage(sourcePage, sourceWs, targetUrl, preferredTitle, useHistoryBack = true) {
   const state = store.getState();
-  const directParentId = sourcePage.id;
   const cleanTitle = cleanPageTitle(preferredTitle, getHostname(targetUrl));
   const sourceIdentity = extractResourceIdentity(sourcePage.url);
+  const targetKey = dedupKey(targetUrl);
+
+  // 场景优化：若当前是临时衍生子页（如卡片编辑页），用户点击「退出 / 保存并退出」跳回了它的某个祖先父看板：
+  // 1) 直接关闭该已退出的临时编辑子页并切回祖先父看板（不留僵尸编辑页）
+  // 2) 若子页刚刚执行过保存（dirty），立刻自动刷新父看板展示保存后的最新内容！
+  if (sourcePage.parentPageId) {
+    const pageById = new Map(sourceWs.pages.map((p) => [p.id, p]));
+    const visited = new Set([sourcePage.id]);
+    let cur = pageById.get(sourcePage.parentPageId);
+    let matchedAncestor = null;
+    while (cur && !visited.has(cur.id)) {
+      visited.add(cur.id);
+      if (dedupKey(cur.url) === targetKey) {
+        matchedAncestor = cur;
+        break;
+      }
+      cur = cur.parentPageId ? pageById.get(cur.parentPageId) : null;
+    }
+
+    if (matchedAncestor) {
+      iframeManager.clearInteraction(sourcePage.id);
+      const shouldCloseTempEditor = sourcePage.isTemp && !sourcePage.pinned;
+      if (shouldCloseTempEditor) {
+        deletePage(sourcePage.id, matchedAncestor.id);
+      } else {
+        openPageInWorkspace(sourceWs.id, matchedAncestor.id);
+      }
+      // 若 deletePage / openPageInWorkspace 尚未消费（例如未触发切窗格），兜底刷新一次脏父看板
+      if (iframeManager.consumePageDirty(matchedAncestor.id)) {
+        iframeManager.markSplitCooldown(matchedAncestor.id, 2600);
+        iframeManager.reloadPage(matchedAncestor.id);
+        showToast(`已返回「${cleanPageTitle(matchedAncestor.title)}」并刷新最新内容`);
+      } else if (shouldCloseTempEditor) {
+        showToast(`已退出编辑并返回「${cleanPageTitle(matchedAncestor.title)}」`);
+      }
+      return;
+    }
+  }
+
+  const directParentId = sourcePage.id;
 
   // 清除交互凭证并设置冷却期，防止恢复原页面时的回退/重载再次触发拆分
   iframeManager.clearInteraction(sourcePage.id);
@@ -2228,11 +2286,27 @@ function bindEvents() {
     const data = e.data;
     if (!data || data.__panebox !== 'PANEBOX_FRAME_BRIDGE_V2') return;
 
-    // 用户主动新开外链 OPEN_CHILD 及真实点击手势 USER_INTERACTED 允许从嵌套子 iframe（如中国式报表 Pro）向上归属父看板；
+    // 用户主动新开外链 OPEN_CHILD、真实点击手势 USER_INTERACTED 及保存事件 PAGE_SAVED 允许从嵌套子 iframe 向上归属父看板；
     // 所有路由变更/加载完成/标题更新事件仍严格限定为顶层面板 iframe，彻底杜绝客服机器人等内嵌挂件误拆！
-    const allowNested = data.type === 'OPEN_CHILD' || data.type === 'USER_INTERACTED';
+    const allowNested = data.type === 'OPEN_CHILD' || data.type === 'USER_INTERACTED' || data.type === 'PAGE_SAVED';
     const src = iframeManager.findSourceByWindow(e.source, { allowNested });
     const state = store.getState();
+
+    if (data.type === 'PAGE_SAVED' && src?.pageId) {
+      const found = store.findPageById(src.pageId);
+      if (found) {
+        // 沿血缘链向上标记所有祖先父页面为「待刷新」，切回任一父看板时自动刷新一次展示最新保存结果！
+        const pageById = new Map(found.workspace.pages.map((p) => [p.id, p]));
+        const visited = new Set([found.page.id]);
+        let ancestorId = found.page.parentPageId;
+        while (ancestorId && pageById.has(ancestorId) && !visited.has(ancestorId)) {
+          visited.add(ancestorId);
+          iframeManager.markPageDirty(ancestorId);
+          ancestorId = pageById.get(ancestorId).parentPageId;
+        }
+      }
+      return;
+    }
 
     if (data.type === 'USER_INTERACTED' && src?.pageId) {
       iframeManager.recordUserInteraction(src.pageId, {

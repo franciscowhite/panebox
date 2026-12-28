@@ -23,6 +23,7 @@ export class IframeManager {
     this.pendingUnloadClicks = new Map(); // pageId -> { clickedTitle, fromUrl, ts }
     this.userInteractions = new Map(); // pageId -> { clickedTitle, fromUrl, ts }
     this.splitCooldownUntil = new Map(); // pageId -> timestamp
+    this.dirtyPageIds = new Set(); // 子页执行过保存操作，切回父看板时自动刷新一次以呈现最新内容
     this._rafId = null;
 
     this._bindObservers();
@@ -200,12 +201,23 @@ export class IframeManager {
     }
   }
 
+  markPageDirty(pageId) {
+    if (pageId) this.dirtyPageIds.add(pageId);
+  }
+
+  consumePageDirty(pageId) {
+    if (!pageId || !this.dirtyPageIds.has(pageId)) return false;
+    this.dirtyPageIds.delete(pageId);
+    return true;
+  }
+
   disposePage(pageId) {
     this.sleepingIds.delete(pageId);
     this.loadingIds.delete(pageId);
     this.pendingUnloadClicks.delete(pageId);
     this.userInteractions.delete(pageId);
     this.splitCooldownUntil.delete(pageId);
+    this.dirtyPageIds.delete(pageId);
     this._clearRefreshTimer(pageId);
     for (const [key, entry] of Array.from(this.pool.entries())) {
       if (entry.pageId === pageId) {
