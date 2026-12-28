@@ -85,9 +85,14 @@ export class IframeManager {
         if (hostEl) hostEl.textContent = getHostname(pageUrl || entry.url);
       }
       entry.veil.classList.remove('done');
-      // 兜底：最多展示 7 秒，避免部分站点长轮询导致加载层不退
+      // 兜底：最多展示 7 秒，同时清理 loading 态避免长轮询页面导致顶栏加载图标永久旋转消耗 CPU
       entry.veilTimer = setTimeout(() => {
+        entry.loading = false;
         entry.veil?.classList.add('done');
+        const stillLoading = Array.from(this.pool.values()).some((e) => e.pageId === entry.pageId && e.loading);
+        if (!stillLoading && this.loadingIds.delete(entry.pageId)) {
+          this.onLifecycleChange();
+        }
       }, 7000);
     } else {
       entry.veil.classList.add('done');

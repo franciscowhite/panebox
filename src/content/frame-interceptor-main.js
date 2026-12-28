@@ -417,8 +417,9 @@
   window.addEventListener('popstate', () => setTimeout(() => reportNavChange(true, 'pop'), 30));
   window.addEventListener('hashchange', () => setTimeout(() => reportNavChange(false, 'hash'), 30));
 
-  // 极轻量 URL 变化兜底轮询（仅比对字符串，防止微前端/自定义路由绕过 History 原型劫持）
+  // 极轻量 URL 变化兜底轮询（后台隐藏态跳过，仅比对字符串，零 CPU 负担）
   setInterval(() => {
+    if (document.hidden) return;
     if (window.location.href !== lastReportedUrl) {
       reportNavChange(false, 'poll');
     }

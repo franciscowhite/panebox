@@ -1726,8 +1726,16 @@ body.dragging-page .pane-iframe-wrap {
 }
 
 .pane-loading-veil.done {
+  display: none;
   opacity: 0;
   visibility: hidden;
+}
+
+.pane-loading-veil.done .pane-loading-bar::after,
+.pane-loading-veil.done .pane-loading-spinner,
+.pane-iframe-wrap.hidden-keepalive .pane-loading-bar::after,
+.pane-iframe-wrap.hidden-keepalive .pane-loading-spinner {
+  animation: none;
 }
 
 .pane-loading-bar {
@@ -1736,14 +1744,22 @@ body.dragging-page .pane-iframe-wrap {
   left: 0;
   right: 0;
   height: 2px;
-  background: linear-gradient(90deg, transparent 0%, var(--accent) 45%, #38bdf8 70%, transparent 100%);
-  background-size: 200% 100%;
-  animation: pb-loading-slide 1.2s linear infinite;
+  overflow: hidden;
+}
+
+.pane-loading-bar::after {
+  content: "";
+  display: block;
+  width: 42%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent 0%, var(--accent) 50%, #38bdf8 80%, transparent 100%);
+  will-change: transform;
+  animation: pb-loading-slide 1.15s ease-in-out infinite;
 }
 
 @keyframes pb-loading-slide {
-  0% { background-position: 100% 0; }
-  100% { background-position: -100% 0; }
+  0% { transform: translate3d(-100%, 0, 0); }
+  100% { transform: translate3d(260%, 0, 0); }
 }
 
 .pane-loading-card {
