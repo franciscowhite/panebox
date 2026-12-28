@@ -194,7 +194,10 @@ test('dedupKey 与 migrateAndSanitizeState 支持同数据集不同子 Tab、来
     dedupKey('https://bi.example.com/dataset?dsId=b2')
   );
 
-  // 清洗历史已存在的重复数据集（包含不同路径入口但同父看板+同源+同真实数据集名），且 layout 指向自动重映射不丢失
+  // 清洗历史已存在的重复数据集：
+  // - 同唯一 ID 不同子 Tab（p_ds1 / p_ds2）合并去重
+  // - 无 ID 中转入口但同名（p_ds_redirect）合并去重
+  // - 拥有不同高熵唯一 ID 的 ETL 页面（p_etl）绝不因同名被误合并
   const dupState = {
     workspaces: [
       {
@@ -204,23 +207,24 @@ test('dedupKey 与 migrateAndSanitizeState 支持同数据集不同子 Tab、来
           { id: 'p_main', title: '测试', url: 'https://kongming.shuiditech.com/page/p_10001' },
           { id: 'p_ds1', title: '在线服务总结_v2', url: 'https://kongming.shuiditech.com/data-source/f517cbc8745574101a26e2d6/overview?cardId=12', parentPageId: 'p_main' },
           { id: 'p_ds2', title: '在线服务总结_v2', url: 'https://kongming.shuiditech.com/data-source/f517cbc8745574101a26e2d6/details/data-structure', parentPageId: 'p_main' },
-          { id: 'p_ds3', title: '在线服务总结_v2', url: 'https://kongming.shuiditech.com/data-center/etl/e99887766554433221100', parentPageId: 'p_main' }
+          { id: 'p_ds_redirect', title: '在线服务总结_v2', url: 'https://kongming.shuiditech.com/data-center/entry', parentPageId: 'p_main' },
+          { id: 'p_etl', title: '在线服务总结_v2', url: 'https://kongming.shuiditech.com/data-center/etl/e99887766554433221100', parentPageId: 'p_main' }
         ],
         activePaneId: 'pane1',
-        layout: { type: 'pane', id: 'pane1', pageId: 'p_ds3' }
+        layout: { type: 'pane', id: 'pane1', pageId: 'p_ds_redirect' }
       }
     ]
   };
   const cleaned = migrateAndSanitizeState(dupState);
-  assert.equal(cleaned.workspaces[0].pages.length, 2);
+  assert.equal(cleaned.workspaces[0].pages.length, 3);
   assert.equal(cleaned.workspaces[0].layout.pageId, 'p_ds1');
 
-  // absorbPagesIntoState 同样对同父看板下同名同源数据集自动去重
-  const absorbed = absorbPagesIntoState(cleaned, [
-    { title: '在线服务总结_v2', url: 'https://kongming.shuiditech.com/data-center/other-entry/x1234567890ab' }
+  // absorbPagesIntoState：无 ID 中转入口命中同名语义去重；不同高熵唯一 ID 绝不误合并
+  const absorbedRedirect = absorbPagesIntoState(cleaned, [
+    { title: '在线服务总结_v2', url: 'https://kongming.shuiditech.com/data-center/other-entry' }
   ], { workspaceId: 'w1', parentPageId: 'p_main', isTemp: true });
-  assert.equal(absorbed.deduplicated, true);
-  assert.equal(absorbed.state.workspaces[0].pages.length, 2);
+  assert.equal(absorbedRedirect.deduplicated, true);
+  assert.equal(absorbedRedirect.state.workspaces[0].pages.length, 3);
 
   // 不同主看板钻取到已被其他独立主标签打开的公共数据源时，仍在当前看板下独立拆分子集，不被其他主标签吞并！
   const withTwoBoards = {
@@ -246,4 +250,21 @@ test('dedupKey 与 migrateAndSanitizeState 支持同数据集不同子 Tab、来
   // 清洗也应完整保留不同看板树下的独立子集，不与顶栏独立主标签误合并
   const afterSanitize = migrateAndSanitizeState(drillShared.state);
   assert.equal(afterSanitize.workspaces[0].pages.length, 3);
+
+  // 同一看板下不同卡片的编辑页（按钮文案都叫「编辑」，但各自拥有不同的卡片唯一 ID）绝不能误去重！
+  const editCard1 = absorbPagesIntoState(withTwoBoards, [
+    { title: '编辑', url: 'https://kongming.shuiditech.com/card/s8ab829e318574905b1609c0/edit?pgId=vb8e65cf796a13401655abd9_draft&from=page' }
+  ], { workspaceId: 'w1', parentPageId: 'board_b', isTemp: true });
+  const editCard2 = absorbPagesIntoState(editCard1.state, [
+    { title: '编辑', url: 'https://kongming.shuiditech.com/card/k9cd112e998574905b9900a1/edit?pgId=vb8e65cf796a13401655abd9_draft&from=page' }
+  ], { workspaceId: 'w1', parentPageId: 'board_b', isTemp: true });
+  assert.equal(editCard2.deduplicated, false);
+  assert.equal(editCard2.state.workspaces[0].pages.length, 4);
+
+  // 再次点同一张卡片 1 的「编辑」-> 命中相同唯一 ID -> 精准去重！
+  const editCard1Again = absorbPagesIntoState(editCard2.state, [
+    { title: '编辑', url: 'https://kongming.shuiditech.com/card/s8ab829e318574905b1609c0/edit?pgId=vb8e65cf796a13401655abd9_draft&from=other' }
+  ], { workspaceId: 'w1', parentPageId: 'board_b', isTemp: true });
+  assert.equal(editCard1Again.deduplicated, true);
+  assert.equal(editCard1Again.state.workspaces[0].pages.length, 4);
 });

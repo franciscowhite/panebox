@@ -84,11 +84,13 @@ const SUB_TAB_SEGMENTS = new Set([
   'info', 'meta', 'metadata', 'log', 'logs', 'runs', 'run', 'tab', 'etl', 'index', 'default'
 ]);
 
-// 通用占位标题（站点品牌名或模块名，不应锁死为页面名称，应等待真实面包屑/标题更新）
+// 通用占位标题与按钮动作词（不应锁死为页面名称，也绝不参与同名去重）
 export const GENERIC_PAGE_TITLES = new Set([
   '水滴', '观远', '观远bi', '孔明bi', 'guandata',
   '数据集', '智能etl', '数据分析', '数据准备', '数据应用', '云市场',
-  '首页', '工作台', '飞书云文档', '加载中', 'loading'
+  '首页', '工作台', '飞书云文档', '加载中', 'loading',
+  '编辑', '查看', '详情', '新建', '打开', '预览', '设置', '更多', '另存为', '点击前往', '前往',
+  'edit', 'view', 'detail', 'details', 'preview', 'new', 'create'
 ]);
 
 export function isGenericPageTitle(title) {
@@ -173,21 +175,16 @@ export function isStrongUniqueIdSegment(seg) {
   const s = String(seg || '').trim();
   if (!s) return false;
   if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return true;
-  if (s.length >= 16 && /\d/.test(s) && /[a-f]/i.test(s) && /^[a-z0-9_-]+$/i.test(s)) return true;
+  if (s.length >= 16 && /\d/.test(s) && /[a-z]/i.test(s) && /^[a-z0-9_-]+$/i.test(s)) return true;
   return false;
 }
 
 /**
- * 提取网页核心资源身份（用于判断 SPA 跳转是「同页面切 Tab/改筛选器/前缀重定向」还是「真正切到了另一个看板/数据源」）
- * 1) 若同域路径或 Hash 中含高熵唯一资源 ID（如观远 24 位 hex / UUID），直接以 `${origin}#id:${id}` 归一，抗任意前后缀重写！
- * 2) 否则兼容 Path 路由以及任意路径前缀下的 Hash 路由（如 /#/data-source/id、/bi/#/page/id）。
+ * 提取 URL 路径或 Hash 中最后一个高熵唯一资源 ID（若不存在则返回空串）
  */
-export function extractResourceIdentity(url) {
+export function extractStrongUniqueId(url) {
   try {
     const u = new URL(url);
-    const origin = u.origin.toLowerCase();
-
-    // 优先检查路径与 Hash 中的高熵全局唯一 ID（抗 /data-source/<id> <-> /data-center/data-source/<id>/etl/overview 等前缀变化）
     const hashPath = (u.hash && u.hash.startsWith('#/')) ? u.hash.slice(1).split('?')[0] : '';
     const allSegs = [
       ...u.pathname.split('/'),
@@ -198,10 +195,27 @@ export function extractResourceIdentity(url) {
     for (const seg of allSegs) {
       if (isStrongUniqueIdSegment(seg)) lastStrongId = seg.toLowerCase();
     }
+    return lastStrongId;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 提取网页核心资源身份（用于判断 SPA 跳转是「同页面切 Tab/改筛选器/前缀重定向」还是「真正切到了另一个看板/数据源」）
+ * 1) 若同域路径或 Hash 中含高熵唯一资源 ID（如观远 24 位 ID / UUID），直接以 `${origin}#id:${id}` 归一，抗任意前后缀重写！
+ * 2) 否则兼容 Path 路由以及任意路径前缀下的 Hash 路由（如 /#/data-source/id、/bi/#/page/id）。
+ */
+export function extractResourceIdentity(url) {
+  try {
+    const u = new URL(url);
+    const origin = u.origin.toLowerCase();
+    const lastStrongId = extractStrongUniqueId(url);
     if (lastStrongId) {
       return `${origin}#id:${lastStrongId}`;
     }
 
+    const hashPath = (u.hash && u.hash.startsWith('#/')) ? u.hash.slice(1).split('?')[0] : '';
     const cleanPath = u.pathname === '/' ? '' : normalizeResourcePath(u.pathname);
     if (hashPath) {
       return `${origin}${cleanPath}#${normalizeResourcePath(hashPath)}`;

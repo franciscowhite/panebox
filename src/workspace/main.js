@@ -22,6 +22,7 @@ import {
   formatRefreshLabel,
   escapeHtml,
   extractResourceIdentity,
+  extractStrongUniqueId,
   isAuthUrl,
   isGenericPageTitle,
   cleanPageTitle,
@@ -2721,13 +2722,14 @@ function upgradeGenericTitleIfNeeded(pageId, rawTitle) {
       const myRootId = getRootId(pageId);
       const hostLower = getHostname(page.url).toLowerCase();
       const titleLower = cleaned.toLowerCase();
-      const sameTitleDup = workspace.pages.find((p) => (
-        p.id !== pageId
-        && p.parentPageId
-        && getRootId(p.id) === myRootId
-        && getHostname(p.url).toLowerCase() === hostLower
-        && cleanPageTitle(p.title, '').toLowerCase() === titleLower
-      ));
+      const myStrongId = extractStrongUniqueId(page.url);
+      const sameTitleDup = workspace.pages.find((p) => {
+        if (p.id === pageId || !p.parentPageId || getRootId(p.id) !== myRootId) return false;
+        if (getHostname(p.url).toLowerCase() !== hostLower) return false;
+        if (cleanPageTitle(p.title, '').toLowerCase() !== titleLower) return false;
+        const otherStrongId = extractStrongUniqueId(p.url);
+        return !myStrongId || !otherStrongId || myStrongId === otherStrongId;
+      });
       if (sameTitleDup) {
         mergeDuplicatePageInto(pageId, sameTitleDup.id, workspace.id, cleaned);
         showToast(`已自动合并重复页面「${cleaned}」`);

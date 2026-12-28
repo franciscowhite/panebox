@@ -26,6 +26,7 @@ import {
   normalizeUrl,
   getHostname,
   extractResourceIdentity,
+  extractStrongUniqueId,
   hasPathResourceId,
   cleanPageTitle,
   isGenericPageTitle
@@ -152,13 +153,14 @@ export function migrateAndSanitizeState(raw) {
 
     const pages = [];
     const seenKeys = new Map(); // scopeKey -> kept pageId
-    const seenSemanticKeys = new Map(); // rootId|host|title -> kept pageId
+    const seenSemanticKeys = new Map(); // rootId|host|title -> { pageId, strongId }
     const idRedirect = new Map(); // removed dup pageId -> kept pageId
 
     for (const p of rawPages) {
       const rootId = p.parentPageId ? getRawRootId(p.id) : null;
       const scope = rootId ? `tree:${rootId}` : 'top';
       const urlScopeKey = `${scope}|${dedupKey(p.url)}`;
+      const myStrongId = extractStrongUniqueId(p.url);
       const semKey = (rootId && !isGenericPageTitle(p.title) && p.title !== getHostname(p.url))
         ? `${rootId}|${getHostname(p.url).toLowerCase()}|${p.title.toLowerCase()}`
         : '';
@@ -167,13 +169,19 @@ export function migrateAndSanitizeState(raw) {
         idRedirect.set(p.id, seenKeys.get(urlScopeKey));
         continue;
       }
+      // 只有当至少一方不含高熵唯一 ID 时才允许按标题语义去重；两方均有明确不同 ID（如两张不同卡片编辑页）绝不误合并！
       if (semKey && seenSemanticKeys.has(semKey)) {
-        idRedirect.set(p.id, seenSemanticKeys.get(semKey));
-        continue;
+        const prev = seenSemanticKeys.get(semKey);
+        if (!myStrongId || !prev.strongId || myStrongId === prev.strongId) {
+          idRedirect.set(p.id, prev.pageId);
+          continue;
+        }
       }
 
       seenKeys.set(urlScopeKey, p.id);
-      if (semKey) seenSemanticKeys.set(semKey, p.id);
+      if (semKey && !seenSemanticKeys.has(semKey)) {
+        seenSemanticKeys.set(semKey, { pageId: p.id, strongId: myStrongId });
+      }
       validPageIds.add(p.id);
       pages.push(p);
     }
@@ -437,15 +445,17 @@ export function absorbPagesIntoState(currentState, items, options = {}) {
         && dedupKey(p.url) === key
       ));
 
-      // 同根看板子树下 + 同源 + 同真实非通用标题语义去重（防同一数据集经中转入口与直链各开一次）
+      // 同根看板子树下 + 同源 + 同真实非通用标题语义去重（仅当至少一方不含高熵唯一 ID 时启用；两张不同卡片/不同唯一 ID 绝不误合并！）
       if (!existing && !isGenericPageTitle(cleanIncomingTitle) && cleanIncomingTitle !== getHostname(url)) {
         const targetTitleLower = cleanIncomingTitle.toLowerCase();
-        existing = targetWs.pages.find((p) => (
-          p.parentPageId
-          && getRootOf(targetWs.pages, p.id) === rootAncestorId
-          && getHostname(p.url).toLowerCase() === hostLower
-          && cleanPageTitle(p.title, '').toLowerCase() === targetTitleLower
-        ));
+        const incomingStrongId = extractStrongUniqueId(url);
+        existing = targetWs.pages.find((p) => {
+          if (!p.parentPageId || getRootOf(targetWs.pages, p.id) !== rootAncestorId) return false;
+          if (getHostname(p.url).toLowerCase() !== hostLower) return false;
+          if (cleanPageTitle(p.title, '').toLowerCase() !== targetTitleLower) return false;
+          const existingStrongId = extractStrongUniqueId(p.url);
+          return !incomingStrongId || !existingStrongId || incomingStrongId === existingStrongId;
+        });
       }
     } else {
       // 独立主标签模式（手动输入 / 吸入外部标签）：跨容器全局去重

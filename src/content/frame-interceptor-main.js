@@ -97,7 +97,7 @@
     const s = String(seg || '').trim();
     if (!s) return false;
     if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return true;
-    if (s.length >= 16 && /\d/.test(s) && /[a-f]/i.test(s) && /^[a-z0-9_-]+$/i.test(s)) return true;
+    if (s.length >= 16 && /\d/.test(s) && /[a-z]/i.test(s) && /^[a-z0-9_-]+$/i.test(s)) return true;
     return false;
   }
 
@@ -327,14 +327,21 @@
 
   function extractBestTitle() {
     const docTitle = cleanLabel(document.title || '');
-    const genericRe = /^(数据集|智能ETL|数据分析|数据准备|数据应用|云市场|首页|工作台|飞书云文档|水滴|观远|观远BI|孔明BI|Guandata|加载中|loading)$/i;
+    const genericRe = /^(数据集|智能ETL|数据分析|数据准备|数据应用|云市场|首页|工作台|飞书云文档|水滴|观远|观远BI|孔明BI|Guandata|加载中|loading|编辑|查看|详情|新建|打开|预览|设置|更多|另存为|点击前往|前往|edit|view|detail|details)$/i;
     if (docTitle && !genericRe.test(docTitle)) return docTitle;
+
+    // 优先尝试卡片编辑页标题输入框（如观远卡片编辑态顶部名称）
+    const titleInput = document.querySelector('input[class*="card-title"], input[class*="chart-title"], input[placeholder*="卡片名称"], input[placeholder*="标题"]');
+    const inputVal = cleanLabel(titleInput?.value || '');
+    if (inputVal && inputVal.length >= 2 && inputVal.length <= 48 && !genericRe.test(inputVal)) {
+      return inputVal;
+    }
 
     const selectors = [
       '[class*="breadcrumb"] > *:last-child',
       '.ant-breadcrumb > span:last-child .ant-breadcrumb-link',
       '.ant-breadcrumb > span:last-child',
-      '[class*="dataset-name"], [class*="page-title"], [class*="header-title"]',
+      '[class*="card-title"], [class*="dataset-name"], [class*="page-title"], [class*="header-title"]',
       'h1',
       'h2'
     ];
