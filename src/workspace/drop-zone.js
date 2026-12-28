@@ -1,4 +1,6 @@
-// VS Code 级五区拖拽分屏热区引擎（左/右/上/下 24% 边缘自动预览并分裂，中间替换）
+// VS Code 级五区拖拽分屏热区引擎（瑞士极简风格 + 免费 Lucide 矢量图标）
+
+import { icon } from '../shared/icons.js';
 
 const EDGE_THRESHOLD = 0.24;
 
@@ -20,17 +22,14 @@ export function computeDropZone(clientX, clientY, rect) {
   return 'bottom';
 }
 
-const ZONE_LABELS = {
-  center: '替换当前窗格显示',
-  left: '◧ 向左分裂并打开',
-  right: '◨ 向右分裂并打开',
-  top: '⬒ 向上分裂并打开',
-  bottom: '⬓ 向下分裂并打开'
+const ZONE_META = {
+  center: { iconName: 'app-window', text: '替换当前窗格' },
+  left: { iconName: 'columns-2', text: '向左分裂打开' },
+  right: { iconName: 'columns-2', text: '向右分裂打开' },
+  top: { iconName: 'rows-2', text: '向上分裂打开' },
+  bottom: { iconName: 'rows-2', text: '向下分裂打开' }
 };
 
-/**
- * 为指定窗格元素绑定五区拖拽分屏热区
- */
 export function attachPaneDropZone(paneEl, paneId, onDropAction) {
   const overlay = document.createElement('div');
   overlay.className = 'drop-zone-overlay hidden';
@@ -59,14 +58,13 @@ export function attachPaneDropZone(paneEl, paneId, onDropAction) {
       currentZone = zone;
       overlay.classList.remove('hidden');
       previewEl.dataset.zone = zone;
-      labelEl.textContent = ZONE_LABELS[zone];
+      const meta = ZONE_META[zone];
+      labelEl.innerHTML = `${icon(meta.iconName, 14)}<span>${meta.text}</span>`;
     }
   });
 
   paneEl.addEventListener('dragleave', (e) => {
-    if (!paneEl.contains(e.relatedTarget)) {
-      hideOverlay();
-    }
+    if (!paneEl.contains(e.relatedTarget)) hideOverlay();
   });
 
   paneEl.addEventListener('drop', (e) => {

@@ -14,7 +14,17 @@ export class WorkspaceStore {
 
   async init() {
     const stored = await chrome.storage.local.get(STORAGE_KEY);
-    this.state = migrateAndSanitizeState(stored[STORAGE_KEY]);
+    const raw = stored[STORAGE_KEY];
+    this.state = migrateAndSanitizeState(raw);
+
+    // 若初始化清洗合并了历史重复页面或补齐了新字段，立刻回写干净状态到存储层
+    const rawPageCnt = Array.isArray(raw?.workspaces)
+      ? raw.workspaces.reduce((acc, w) => acc + (Array.isArray(w?.pages) ? w.pages.length : 0), 0)
+      : 0;
+    const cleanPageCnt = this.state.workspaces.reduce((acc, w) => acc + w.pages.length, 0);
+    if (!raw || raw.schemaVersion !== this.state.schemaVersion || rawPageCnt !== cleanPageCnt) {
+      this._scheduleSave();
+    }
 
     // 监听来自 Popup / 快捷键 / 右键菜单的外部状态变更
     chrome.storage.onChanged.addListener((changes, area) => {

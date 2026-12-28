@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "PaneBox — 极简分屏网页容器",
   "short_name": "PaneBox",
-  "version": "1.0.0",
-  "description": "极简无干扰分屏网页容器：纯净独立窗口隐藏地址与书签栏，保留系统任务栏，支持无限多开、五区拖拽分屏、零刷新保活与 LRU 自动内存休眠。",
+  "version": "2.2.0",
+  "description": "极简分屏网页容器：把常用 BI 看板与办公网页装进清爽独立窗口，支持多层子页自动拆分去重、极速壁纸首页、书签历史搜索、顶栏自定义与自动休眠省内存。",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
@@ -26,10 +26,22 @@
     "tabs",
     "storage",
     "declarativeNetRequest",
-    "contextMenus"
+    "contextMenus",
+    "webNavigation",
+    "bookmarks",
+    "history"
   ],
   "host_permissions": [
     "<all_urls>"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["src/content/frame-interceptor-main.js"],
+      "all_frames": true,
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
   ],
   "declarative_net_request": {
     "rule_resources": [
@@ -45,7 +57,7 @@
       "suggested_key": {
         "default": "Alt+Shift+P"
       },
-      "description": "打开或切换到 PaneBox 纯净容器窗口"
+      "description": "打开或切换到 PaneBox 容器窗口"
     },
     "absorb-current-tab": {
       "suggested_key": {

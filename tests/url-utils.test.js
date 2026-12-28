@@ -5,7 +5,13 @@ import {
   isAbsorbableUrl,
   getHostname,
   formatRefreshLabel,
-  escapeHtml
+  escapeHtml,
+  extractResourceIdentity,
+  isAuthUrl,
+  isGenericPageTitle,
+  isResourceIdSegment,
+  cleanPageTitle,
+  buildSearchUrl
 } from '../src/shared/url-utils.js';
 import { computeDropZone } from '../src/workspace/drop-zone.js';
 
@@ -40,4 +46,74 @@ test('computeDropZone 精准判定五区拖拽热区', () => {
   assert.equal(computeDropZone(950, 400, rect), 'right');
   assert.equal(computeDropZone(500, 40, rect), 'top');
   assert.equal(computeDropZone(500, 760, rect), 'bottom');
+});
+
+test('extractResourceIdentity 区分同页切 Tab 与跨数据集/跨模块跳转', () => {
+  // 同一个数据集内切 概览 / 模型结构 / 血缘关系，或改筛选参数 -> 身份相同，绝不误拆
+  assert.equal(
+    extractResourceIdentity('https://bi.example.com/data-source/ds123/details/overview'),
+    extractResourceIdentity('https://bi.example.com/data-source/ds123/details/schema')
+  );
+  assert.equal(
+    extractResourceIdentity('https://bi.example.com/dashboard/p1?range=7d'),
+    extractResourceIdentity('https://bi.example.com/dashboard/p1?range=30d')
+  );
+
+  // 切换不同数据集 ID 或从看板切到数据准备 -> 身份不同，自动拆分为衍生子页
+  assert.notEqual(
+    extractResourceIdentity('https://bi.example.com/data-source/ds123/details/overview'),
+    extractResourceIdentity('https://bi.example.com/data-source/ds999/details/overview')
+  );
+  assert.notEqual(
+    extractResourceIdentity('https://bi.example.com/dashboard/p1'),
+    extractResourceIdentity('https://bi.example.com/data-source/ds123/etl/details/overview')
+  );
+
+  // 兼容 Hash 路由 SPA（含带路径前缀如 /bi/#/ 与 /index.html#/）
+  assert.equal(
+    extractResourceIdentity('https://bi.example.com/#/data-source/abc/overview'),
+    extractResourceIdentity('https://bi.example.com/#/data-source/abc/cards')
+  );
+  assert.notEqual(
+    extractResourceIdentity('https://bi.example.com/#/data-source/abc/overview'),
+    extractResourceIdentity('https://bi.example.com/#/data-source/xyz/overview')
+  );
+  assert.equal(
+    extractResourceIdentity('https://bi.example.com/bi/#/data-source/abc/overview'),
+    extractResourceIdentity('https://bi.example.com/bi/#/data-source/abc/schema')
+  );
+  assert.notEqual(
+    extractResourceIdentity('https://bi.example.com/bi/#/page/p1'),
+    extractResourceIdentity('https://bi.example.com/bi/#/data-source/ds2/overview')
+  );
+
+  // 唯一资源 ID 结构级截断：任意未知子 Tab 尾段（如 /data-structure、/metadata-check、/custom-tab）一律归为同一资源
+  assert.equal(isResourceIdSegment('f517cbc8745574101a26e2d6'), true);
+  assert.equal(isResourceIdSegment('overview'), false);
+  assert.equal(
+    extractResourceIdentity('https://kongming.shuiditech.com/data-source/f517cbc8745574101a26e2d6/overview/data-structure'),
+    extractResourceIdentity('https://kongming.shuiditech.com/data-source/f517cbc8745574101a26e2d6/custom-unknown-tab')
+  );
+  assert.equal(
+    extractResourceIdentity('https://kongming.shuiditech.com/data-source/f517cbc8745574101a26e2d6'),
+    extractResourceIdentity('https://kongming.shuiditech.com/data-source/f517cbc8745574101a26e2d6/metadata-check')
+  );
+  assert.equal(isGenericPageTitle('水滴'), true);
+  assert.equal(isGenericPageTitle('在线服务总结_v2'), false);
+});
+
+test('isAuthUrl 准确识别登录与 SSO 鉴权链接', () => {
+  assert.equal(isAuthUrl('https://sso.shuiditech.com/next/login?appId=1'), true);
+  assert.equal(isAuthUrl('https://accounts.example.com/oauth/authorize'), true);
+  assert.equal(isAuthUrl('https://kongming.shuiditech.com/data-source/abc/overview'), false);
+});
+
+test('cleanPageTitle 与 buildSearchUrl 清洗冗长统计尾巴并正确构建搜索链接', () => {
+  assert.equal(cleanPageTitle('案例信息 2772127行 7列 最近更新：2026-12-28'), '案例信息');
+  assert.equal(cleanPageTitle('在线会话测试验证 4065203行 45列'), '在线会话测试验证');
+  assert.equal(cleanPageTitle('  ', 'fallback'), 'fallback');
+
+  assert.equal(buildSearchUrl('ClickHouse 窗口函数', 'bing'), 'https://www.bing.com/search?q=ClickHouse%20%E7%AA%97%E5%8F%A3%E5%87%BD%E6%95%B0');
+  assert.equal(buildSearchUrl('panebox', 'google'), 'https://www.google.com/search?q=panebox');
+  assert.equal(buildSearchUrl('飞书文档', 'baidu'), 'https://www.baidu.com/s?wd=%E9%A3%9E%E4%B9%A6%E6%96%87%E6%A1%A3');
 });

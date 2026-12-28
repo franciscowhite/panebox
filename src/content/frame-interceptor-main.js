@@ -1,0 +1,430 @@
+// PaneBox v2.1 容器内 iframe 全路径源头拦截与 SPA 路由追踪桥（MAIN world）
+// 严格隔离：仅在顶级祖先为 chrome-extension:// 时激活，普通网页首行秒退，零性能开销。
+// 覆盖 5 种跳转路径：
+//   1. <a target="_blank"> / Ctrl+点击 / 中键点击
+//   2. 跨核心资源的普通 <a href> 同页点击（如 BI 卡片信息弹窗点「在线服务总结_v2」，零刷新保留原看板！）
+//   3. 离屏创建的 HTMLAnchorElement.prototype.click()
+//   4. JS window.open() 与两段式 window.open('') + location 赋值
+//   5. SPA history.pushState + 整页 location.href 跳转（beforeunload 点击兜底）
+
+(() => {
+  if (window.top === window.self) return;
+
+  const ancestors = window.location.ancestorOrigins;
+  const topOrigin = ancestors && ancestors.length > 0 ? ancestors[ancestors.length - 1] : '';
+  if (!topOrigin.startsWith('chrome-extension://')) return;
+
+  if (window.__PANEBOX_FRAME_BRIDGE__) return;
+  window.__PANEBOX_FRAME_BRIDGE__ = true;
+
+  // 严格区分：直接挂载在 PaneBox 舞台上的第一层 iframe vs 网页内部嵌入的二级/三级小部件子 iframe（如客服挂件/埋点/内嵌组件）
+  // 只有第一层 pane iframe 才参与 SPA 路由追踪、标题同步与整页跳转拆分；嵌套子 iframe 仅拦截用户主动点出的新窗口链接
+  const isDirectPaneFrame = (window.parent === window.top);
+
+  const BRIDGE_TAG = 'PANEBOX_FRAME_BRIDGE_V2';
+  const AUTH_POPUP_RE = /(oauth|sso|login|signin|sign-in|passport|authorize|wechat\.com|alipay\.com|account\.|auth\.)/i;
+  const SUB_TAB_SEGMENTS = new Set([
+    'overview', 'details', 'detail', 'schema', 'model', 'structure', 'data-structure', 'struct',
+    'fields', 'field', 'columns', 'column', 'sample', 'samples', 'rows', 'table',
+    'cards', 'card', 'charts', 'chart', 'security', 'permission', 'permissions', 'auth', 'acl',
+    'update', 'updates', 'schedule', 'history', 'lineage', 'blood', 'relation', 'relations',
+    'create', 'advanced', 'check', 'metadata-check', 'quality', 'rule', 'rules', 'monitor',
+    'preview', 'data', 'settings', 'setting', 'config', 'edit', 'view', 'basic', 'summary',
+    'info', 'meta', 'metadata', 'log', 'logs', 'runs', 'run', 'tab', 'etl', 'index', 'default'
+  ]);
+
+  let autoSplitCrossResource = true;
+  let lastClickedLabel = '';
+
+  function isResourceIdSeg(seg) {
+    const s = String(seg || '').trim();
+    if (!s) return false;
+    if (/^\d{5,}$/.test(s)) return true;
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return true;
+    if (s.length >= 12 && /\d/.test(s) && /^[a-z0-9_-]+$/i.test(s)) return true;
+    if (/^[a-z]{1,6}[_-][a-z0-9_-]{4,}$/i.test(s) && /\d/.test(s)) return true;
+    return false;
+  }
+
+  function normalizeResourcePath(pathStr) {
+    const segs = String(pathStr || '').split('/').map((s) => s.trim()).filter(Boolean);
+    if (segs.length === 0) return '/';
+    let lastIdIdx = -1;
+    for (let i = 0; i < segs.length; i += 1) {
+      if (isResourceIdSeg(segs[i])) lastIdIdx = i;
+    }
+    if (lastIdIdx >= 0) return `/${segs.slice(0, lastIdIdx + 1).join('/')}`;
+    while (segs.length > 2 && SUB_TAB_SEGMENTS.has(segs[segs.length - 1].toLowerCase())) {
+      segs.pop();
+    }
+    return `/${segs.join('/')}`;
+  }
+
+  function resourceId(url) {
+    try {
+      const u = new URL(url);
+      const origin = u.origin.toLowerCase();
+      const cleanPath = u.pathname === '/' ? '' : normalizeResourcePath(u.pathname);
+      if (u.hash && u.hash.startsWith('#/')) {
+        return `${origin}${cleanPath}#${normalizeResourcePath(u.hash.slice(1).split('?')[0])}`;
+      }
+      return `${origin}${normalizeResourcePath(u.pathname)}`;
+    } catch {
+      return String(url || '');
+    }
+  }
+
+  function toAbsHttpUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return '';
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed === 'about:blank' || trimmed.startsWith('javascript:')) {
+      return '';
+    }
+    // 纯页内锚点（# 或 #section）不拦截；但 #/xxx 属于 SPA Hash 路由，必须解析为完整 URL
+    if (trimmed.startsWith('#') && !trimmed.startsWith('#/')) {
+      return '';
+    }
+    try {
+      const parsed = new URL(trimmed, window.location.href);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+      return parsed.href;
+    } catch {
+      return '';
+    }
+  }
+
+  function postToContainer(type, payload = {}) {
+    try {
+      window.top.postMessage({ __panebox: BRIDGE_TAG, type, ...payload }, '*');
+    } catch {
+      // 忽略
+    }
+  }
+
+  function isLikelyAuthPopup(url, features) {
+    if (url && AUTH_POPUP_RE.test(url)) return true;
+    if (typeof features === 'string' && /(width=|height=)/i.test(features)) return true;
+    return false;
+  }
+
+  function cleanLabel(raw) {
+    return String(raw || '')
+      .replace(/\s+/g, ' ')
+      .replace(/\s+\d[\d,.]*\s*行(?:\s+\d[\d,.]*\s*列)?.*$/i, '')
+      .replace(/\s*最近更新[:：].*$/i, '')
+      .trim()
+      .slice(0, 60);
+  }
+
+  function extractLinkTitle(anchor) {
+    if (!anchor) return '';
+    return cleanLabel(anchor.getAttribute('title') || anchor.innerText || anchor.textContent || '');
+  }
+
+  // 1 & 2. 拦截 <a target="_blank">、Ctrl/中键、以及「跨核心资源的普通 <a href>」（解决卡片弹窗点数据集覆盖看板！）
+  function handleAnchorOpen(e, forceIntercept = false) {
+    const target = e.target;
+    if (!target || typeof target.closest !== 'function') return;
+    const anchor = target.closest('a[href]');
+    if (!anchor) return;
+
+    const rawHref = (anchor.getAttribute('href') || '').trim();
+    if (rawHref.startsWith('javascript:')) return;
+    if (rawHref.startsWith('#') && !rawHref.startsWith('#/')) return;
+    if (anchor.hasAttribute('download')) return;
+
+    const absUrl = toAbsHttpUrl(anchor.href || rawHref);
+    if (!absUrl || AUTH_POPUP_RE.test(absUrl)) return;
+
+    const targetAttr = (anchor.getAttribute('target') || '').toLowerCase();
+    const wantsNewTab = forceIntercept
+      || targetAttr === '_blank'
+      || targetAttr === 'blank'
+      || e.ctrlKey
+      || e.metaKey;
+
+    // 仅直接面板 iframe 才拦截同页跨资源 <a href>；嵌套子 iframe（如客服挂件）只拦截明确的新窗口跳转
+    const isCrossResourceLink = isDirectPaneFrame
+      && autoSplitCrossResource
+      && (!targetAttr || targetAttr === '_self')
+      && resourceId(absUrl) !== resourceId(window.location.href);
+
+    if (!wantsNewTab && !isCrossResourceLink) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+
+    postToContainer('OPEN_CHILD', {
+      url: absUrl,
+      title: extractLinkTitle(anchor)
+    });
+  }
+
+  document.addEventListener('click', (e) => {
+    if (e.button !== 0) return;
+    handleAnchorOpen(e, false);
+  }, true);
+
+  document.addEventListener('auxclick', (e) => {
+    if (e.button === 1) handleAnchorOpen(e, true);
+  }, true);
+
+  // 3. 拦截离屏创建的 a.click()
+  const origAnchorClick = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function paneboxAnchorClick(...args) {
+    try {
+      const targetAttr = (this.getAttribute('target') || '').toLowerCase();
+      if (!this.hasAttribute('download')) {
+        const absUrl = toAbsHttpUrl(this.href || this.getAttribute('href') || '');
+        if (absUrl && !AUTH_POPUP_RE.test(absUrl)) {
+          const isBlank = targetAttr === '_blank' || targetAttr === 'blank';
+          const isCross = isDirectPaneFrame && autoSplitCrossResource && resourceId(absUrl) !== resourceId(window.location.href);
+          if (isBlank || isCross) {
+            postToContainer('OPEN_CHILD', {
+              url: absUrl,
+              title: extractLinkTitle(this)
+            });
+            return;
+          }
+        }
+      }
+    } catch {
+      // 回退原生
+    }
+    return origAnchorClick.apply(this, args);
+  };
+
+  // 4. 拦截 JS window.open（含 _self 跨资源跳转与两段式空窗跳转）
+  const nativeOpen = window.open.bind(window);
+  window.open = function paneboxInterceptedOpen(url, target, features) {
+    const targetStr = String(target || '_blank').toLowerCase();
+    const absUrl = toAbsHttpUrl(url);
+
+    if (targetStr === '_self') {
+      if (
+        isDirectPaneFrame
+        && absUrl
+        && autoSplitCrossResource
+        && !isLikelyAuthPopup(absUrl, features)
+        && resourceId(absUrl) !== resourceId(window.location.href)
+      ) {
+        postToContainer('OPEN_CHILD', { url: absUrl, title: lastClickedLabel || '' });
+        return null;
+      }
+      return nativeOpen(url, target, features);
+    }
+
+    if (targetStr === '_parent' || targetStr === '_top') {
+      return nativeOpen(url, target, features);
+    }
+
+    if (absUrl) {
+      if (isLikelyAuthPopup(absUrl, features)) return nativeOpen(url, target, features);
+      postToContainer('OPEN_CHILD', { url: absUrl, title: lastClickedLabel || '' });
+      return null;
+    }
+
+    if (!url || url === 'about:blank') {
+      if (typeof features === 'string' && /(width=|height=)/i.test(features)) {
+        return nativeOpen(url, target, features);
+      }
+      const dispatchDeferred = (nextUrl) => {
+        const resolved = toAbsHttpUrl(nextUrl);
+        if (resolved) postToContainer('OPEN_CHILD', { url: resolved, title: '' });
+      };
+      const fakeLocation = {
+        get href() { return ''; },
+        set href(v) { dispatchDeferred(v); },
+        assign(v) { dispatchDeferred(v); },
+        replace(v) { dispatchDeferred(v); }
+      };
+      return {
+        closed: false,
+        focus() {},
+        close() { this.closed = true; },
+        get location() { return fakeLocation; },
+        set location(v) { dispatchDeferred(v); }
+      };
+    }
+
+    return nativeOpen(url, target, features);
+  };
+
+  // 以下路由追踪、交互凭证、标题同步与整页跳转兜底，仅对直接挂载在 PaneBox 下的第一层面板 iframe 生效
+  // 彻底避免页面内部嵌套的第三方挂件/客服机器人（如 robot.guandata.com）等子 iframe 误触发自动拆分！
+  if (!isDirectPaneFrame) return;
+
+  // 5. SPA 路由追踪 + 父容器持久化交互凭证 + 整页跳转（location.href）兜底上报
+  const bootTime = Date.now();
+  let lastReportedUrl = window.location.href;
+  let lastUserActionAt = 0;
+  let lastInteractReportAt = 0;
+  let ignorePopstateUntil = 0;
+
+  function extractClickedLabel(target) {
+    if (!target || typeof target.closest !== 'function') return '';
+    const item = target.closest('a, button, [role="treeitem"], [role="menuitem"], [role="link"], li, [class*="node"], [class*="item"], [class*="link"], [class*="dataset"], [class*="title"]');
+    const label = cleanLabel(item?.getAttribute?.('title') || item?.innerText || target.innerText || '');
+    return label && label.length <= 48 ? label : '';
+  }
+
+  function recordUserAction(target) {
+    const now = Date.now();
+    lastUserActionAt = now;
+    const label = extractClickedLabel(target);
+    if (label) lastClickedLabel = label;
+
+    // 节流向父容器同步交互凭证（父容器持久化 15 秒，整页刷新/重定向也不会丢失）
+    if (now - lastInteractReportAt > 120) {
+      lastInteractReportAt = now;
+      postToContainer('USER_INTERACTED', {
+        clickedTitle: lastClickedLabel,
+        fromUrl: window.location.href
+      });
+    }
+  }
+
+  document.addEventListener('pointerdown', (e) => recordUserAction(e.target), true);
+  document.addEventListener('click', (e) => recordUserAction(e.target), true);
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') recordUserAction(e.target);
+  }, true);
+
+  // 若页面因 JS location.href 触发整页跳转，提前上报给父容器以便新页面 NAV_READY 时自动拆分并复位原页
+  window.addEventListener('beforeunload', () => {
+    const now = Date.now();
+    if (now - bootTime > 600 && now - lastUserActionAt < 8000 && now >= ignorePopstateUntil) {
+      postToContainer('BEFORE_UNLOAD_CLICK', {
+        clickedTitle: lastClickedLabel,
+        fromUrl: window.location.href
+      });
+    }
+  });
+
+  function extractBestTitle() {
+    const docTitle = cleanLabel(document.title || '');
+    const genericRe = /^(数据集|智能ETL|数据分析|数据准备|数据应用|云市场|首页|工作台|飞书云文档|水滴|观远|观远BI|孔明BI|Guandata|加载中|loading)$/i;
+    if (docTitle && !genericRe.test(docTitle)) return docTitle;
+
+    const selectors = [
+      '[class*="breadcrumb"] > *:last-child',
+      '.ant-breadcrumb > span:last-child .ant-breadcrumb-link',
+      '.ant-breadcrumb > span:last-child',
+      '[class*="dataset-name"], [class*="page-title"], [class*="header-title"]',
+      'h1',
+      'h2'
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      const candidate = cleanLabel(el?.innerText || '');
+      if (candidate && candidate.length >= 2 && candidate.length <= 48 && !genericRe.test(candidate)) {
+        return candidate;
+      }
+    }
+    return docTitle;
+  }
+
+  function reportNavChange(fromPopstate = false, method = 'push') {
+    const cur = window.location.href;
+    if (cur === lastReportedUrl) return;
+    lastReportedUrl = cur;
+
+    if (fromPopstate && Date.now() < ignorePopstateUntil) {
+      postToContainer('NAV_REVERTED', { url: cur, title: extractBestTitle() });
+      return;
+    }
+
+    const now = Date.now();
+    // replaceState 通常是 SPA 加载初始化或规范化 URL，不视为用户主动切页
+    const userInitiated = method !== 'replace'
+      && (now - bootTime > 800)
+      && (now - lastUserActionAt < 8000);
+    postToContainer('NAV_CHANGED', {
+      url: cur,
+      title: extractBestTitle(),
+      clickedTitle: lastClickedLabel,
+      method,
+      userInitiated
+    });
+  }
+
+  const origPushState = History.prototype.pushState;
+  History.prototype.pushState = function (...args) {
+    const ret = origPushState.apply(this, args);
+    setTimeout(() => reportNavChange(false, 'push'), 30);
+    return ret;
+  };
+
+  const origReplaceState = History.prototype.replaceState;
+  History.prototype.replaceState = function (...args) {
+    const ret = origReplaceState.apply(this, args);
+    setTimeout(() => reportNavChange(false, 'replace'), 30);
+    return ret;
+  };
+
+  window.addEventListener('popstate', () => setTimeout(() => reportNavChange(true, 'pop'), 30));
+  window.addEventListener('hashchange', () => setTimeout(() => reportNavChange(false, 'hash'), 30));
+
+  // 极轻量 URL 变化兜底轮询（仅比对字符串，防止微前端/自定义路由绕过 History 原型劫持）
+  setInterval(() => {
+    if (window.location.href !== lastReportedUrl) {
+      reportNavChange(false, 'poll');
+    }
+  }, 350);
+
+  let titleReportTimer = null;
+  const titleObserver = new MutationObserver(() => {
+    clearTimeout(titleReportTimer);
+    titleReportTimer = setTimeout(() => {
+      postToContainer('TITLE_UPDATED', {
+        url: window.location.href,
+        title: extractBestTitle()
+      });
+    }, 350);
+  });
+
+  function attachTitleObserver() {
+    const titleEl = document.querySelector('title');
+    if (titleEl) {
+      titleObserver.observe(titleEl, { childList: true, subtree: true, characterData: true });
+    }
+    const initialTitle = extractBestTitle();
+    postToContainer('NAV_READY', {
+      url: window.location.href,
+      title: initialTitle
+    });
+
+    // 针对 document.title 固定为站点名（如「水滴」）、真实标题异步渲染在面包屑的 SPA，补探两次真实标题
+    const probeTitle = () => {
+      const next = extractBestTitle();
+      if (next) {
+        postToContainer('TITLE_UPDATED', { url: window.location.href, title: next });
+      }
+    };
+    setTimeout(probeTitle, 1000);
+    setTimeout(probeTitle, 2600);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', attachTitleObserver, { once: true });
+  } else {
+    attachTitleObserver();
+  }
+
+  window.addEventListener('message', (e) => {
+    if (e.source !== window.top) return;
+    const data = e.data;
+    if (!data || data.__panebox !== BRIDGE_TAG) return;
+    if (data.type === 'HISTORY_BACK') {
+      ignorePopstateUntil = Date.now() + 1400;
+      history.back();
+    } else if (data.type === 'GO_HOME' && data.url) {
+      ignorePopstateUntil = Date.now() + 1800;
+      window.location.href = data.url;
+    } else if (data.type === 'SYNC_CONFIG') {
+      autoSplitCrossResource = Boolean(data.autoSplitSpaNav);
+    }
+  });
+})();

@@ -1,17 +1,30 @@
-// PaneBox 工作台主协调器：连接 Store、IframeManager、DropZone、CommandPalette 与精简顶栏 UI
+// PaneBox v2.1 工作台主协调器
+// 工程特性：
+// - 首帧 0 IPC 阻塞启动（先渲染首帧，后台异步拉取窗口形态与归档巡检）
+// - 布局拓扑签名缓存（切页不重建分屏 DOM 树，切页 < 1ms）
+// - 5 通道全自动源头拦截（含跨资源普通 <a href> 零刷新拆分 + beforeunload 整页跳转兜底）
+// - Omnibox 万能地址搜索栏（网址 + 书签 + 历史 + 搜索引擎）
+// - 高容量瑞士极简顶栏（左区下拉空间 + 82%+ 标签宽敞区 + 右区 4 高频图标与收纳菜单）
 
 import {
   MSG,
   REFRESH_PRESETS,
-  ALIVE_LIMIT_PRESETS,
-  WORKSPACE_ICONS
+  WORKSPACE_ICONS,
+  TOOLBAR_ACTION_DEFS,
+  DEFAULT_TOOLBAR_ACTIONS
 } from '../shared/constants.js';
+import { icon } from '../shared/icons.js';
 import {
   normalizeUrl,
   isAbsorbableUrl,
   getHostname,
   formatRefreshLabel,
-  escapeHtml
+  escapeHtml,
+  extractResourceIdentity,
+  isAuthUrl,
+  isGenericPageTitle,
+  cleanPageTitle,
+  buildSearchUrl
 } from '../shared/url-utils.js';
 import {
   uid,
@@ -23,42 +36,63 @@ import {
   assignPageToPane,
   clearPageFromLayout
 } from '../shared/layout-tree.js';
-import { createWorkspace } from '../shared/state-schema.js';
+import {
+  createWorkspace,
+  dedupKey,
+  absorbPagesIntoState,
+  archiveTempPages,
+  archiveWorkspaceAsSnapshot,
+  restoreSnapshotToWorkspace
+} from '../shared/state-schema.js';
 import { WorkspaceStore } from './store.js';
 import { IframeManager } from './iframe-manager.js';
 import { attachPaneDropZone } from './drop-zone.js';
 import { CommandPalette } from './command-palette.js';
+import { SmartOmnibox } from './omnibox.js';
+import { StartPageView } from './start-page.js';
 
 const $ = (id) => document.getElementById(id);
 
 const appEl = $('app');
-const workspaceStripEl = $('workspace-strip');
+const wsDropdownBtnEl = $('btn-ws-dropdown');
+const wsDropdownEl = $('ws-dropdown');
 const pageStripEl = $('page-strip');
 const layoutRootEl = $('layout-root');
 const stageHostEl = $('stage-host');
 const iframeStageEl = $('iframe-stage');
 const ctxMenuEl = $('ctx-menu');
-const moreMenuEl = $('more-menu');
-const quickAddPopoverEl = $('quick-add-popover');
+const moreDropdownEl = $('more-dropdown');
+const childrenPopoverEl = $('children-popover');
+const toolbarCustomEl = $('toolbar-custom-actions');
+const startPageEl = $('start-page');
 
 const store = new WorkspaceStore();
 const iframeManager = new IframeManager({
   stageHostEl,
   layoutRootEl,
   iframeStageEl,
+  getState: () => store.getState(),
   onLifecycleChange: () => {
-    // 加载完成 / LRU 自动休眠时仅轻量更新顶栏状态与内存统计，绝不重绘布局树
     renderPageStrip();
-    updateMemoryStatsUI();
+    renderRightToolbar();
+    renderMoreButtonBadge();
+    refreshSettingsMetrics();
+    startPage?.render();
   }
 });
 
 let maximizedPaneId = null;
 let editingWorkspaceId = null;
 let currentWindowType = 'normal';
+let activeArchiveTab = 'snapshots';
+let lastLayoutSignature = '';
 let toastTimer = null;
 let cachedBrowserTabs = [];
 let palette = null;
+let omnibox = null;
+let startPage = null;
+let isStartPageVisible = false;
+let prewarmTimer = null;
 
 function showToast(msg) {
   const el = $('toast');
@@ -70,86 +104,480 @@ function showToast(msg) {
 
 function closeFloatingMenus() {
   ctxMenuEl.classList.add('hidden');
-  moreMenuEl.classList.add('hidden');
-  quickAddPopoverEl.classList.add('hidden');
+  moreDropdownEl.classList.add('hidden');
+  wsDropdownEl.classList.add('hidden');
+  childrenPopoverEl.classList.add('hidden');
+  omnibox?.close();
   appEl.classList.remove('bar-pinned-open');
 }
 
-function updateMemoryStatsUI() {
+function formatShortTime(ts) {
+  const d = new Date(ts || Date.now());
+  const p2 = (n) => String(n).padStart(2, '0');
+  return `${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+}
+
+function hydrateStaticIcons() {
+  $('btn-omnibox').innerHTML = icon('plus', 15);
+  $('btn-nav-home').innerHTML = icon('refresh-cw', 14);
+  $('omnibox-search-icon').innerHTML = icon('search', 15);
+  $('palette-search-icon').innerHTML = icon('search', 16);
+
+  document.querySelectorAll('.modal-close.icon-tool-btn').forEach((btn) => {
+    btn.innerHTML = icon('x', 15);
+  });
+}
+
+function enterStartPage() {
+  isStartPageVisible = true;
+  clearTimeout(prewarmTimer);
+  iframeManager.hideAllForStartPage();
+  startPage?.show();
+  renderRightToolbar();
+  renderPageStrip();
+  refreshNavDriftUI();
+}
+
+function leaveStartPage() {
+  if (!isStartPageVisible) return;
+  isStartPageVisible = false;
+  clearTimeout(prewarmTimer);
+  startPage?.hide();
+  lastLayoutSignature = '';
+  renderAll('full');
+}
+
+function scheduleStartPagePrewarm() {
+  clearTimeout(prewarmTimer);
+  const state = store.getState();
+  if (!isStartPageVisible || !state?.startPagePrewarm) return;
+
+  prewarmTimer = setTimeout(() => {
+    if (!isStartPageVisible) return;
+    const ws = store.getActiveWorkspace();
+    if (!ws) return;
+    const activePane = findPane(ws.layout, ws.activePaneId) || collectPanes(ws.layout)[0];
+    const targetPage = activePane?.pageId ? ws.pages.find((p) => p.id === activePane.pageId) : ws.pages[0];
+    if (targetPage) iframeManager.prewarmPage(targetPage);
+  }, 1500);
+}
+
+/**
+ * 声明式工具栏动作解析（顶栏右侧自定义按钮 + 右侧更多收纳菜单共用，零重复）
+ */
+function getToolbarActionDescriptor(actionId) {
+  const state = store.getState();
+  const ws = store.getActiveWorkspace();
+  const tempCnt = ws ? ws.pages.filter((p) => p.isTemp && !p.pinned).length : 0;
+  const isFs = Boolean(document.fullscreenElement);
+
+  switch (actionId) {
+    case 'home':
+      return {
+        id: 'home',
+        iconName: 'house',
+        label: isStartPageVisible ? '返回工作台页面' : '起始首页（零负载中枢）',
+        title: isStartPageVisible ? '返回当前工作台画面' : '切换至 PaneBox 起始首页（Alt+0）',
+        active: isStartPageVisible,
+        onClick: () => (isStartPageVisible ? leaveStartPage() : enterStartPage())
+      };
+    case 'palette':
+      return {
+        id: 'palette',
+        iconName: 'search',
+        label: '极速命令面板 (Alt+K)',
+        title: '极速命令面板：搜页面、档案与外部标签（Alt+K）',
+        onClick: () => palette.open()
+      };
+    case 'split-h':
+      return {
+        id: 'split-h',
+        iconName: 'columns-2',
+        label: '向右分裂当前窗格（左右并排）',
+        title: '向右分裂当前窗格',
+        onClick: () => { leaveStartPage(); splitActiveWithPage('right', null); }
+      };
+    case 'split-v':
+      return {
+        id: 'split-v',
+        iconName: 'rows-2',
+        label: '向下分裂当前窗格（上下并排）',
+        title: '向下分裂当前窗格',
+        onClick: () => { leaveStartPage(); splitActiveWithPage('bottom', null); }
+      };
+    case 'absorb':
+      return {
+        id: 'absorb',
+        iconName: 'inbox',
+        label: '跨窗口吸入浏览器标签页',
+        title: '跨窗口吸入浏览器标签页',
+        onClick: () => openAbsorbModal()
+      };
+    case 'clean-temp':
+      return {
+        id: 'clean-temp',
+        iconName: 'eraser',
+        label: '清理当前空间临时衍生页',
+        title: tempCnt > 0 ? `清理当前空间 ${tempCnt} 个临时衍生页` : '清理当前空间临时衍生页',
+        badge: tempCnt > 0 ? String(tempCnt) : '',
+        dot: tempCnt > 0,
+        onClick: () => cleanTemporaryPages(ws?.id)
+      };
+    case 'sleep-bg':
+      return {
+        id: 'sleep-bg',
+        iconName: 'power',
+        label: '休眠全部后台页面（立省内存）',
+        title: '休眠全部后台页面以释放内存',
+        onClick: () => {
+          const cnt = iframeManager.sleepAllBackground(store.getState());
+          showToast(cnt > 0 ? `已休眠 ${cnt} 个后台页面并释放内存` : '暂无可休眠的后台页面');
+        }
+      };
+    case 'archive':
+      return {
+        id: 'archive',
+        iconName: 'archive',
+        label: '专题封存与历史归档',
+        title: '专题封存与历史归档',
+        onClick: () => openArchiveModal('snapshots')
+      };
+    case 'auto-hide':
+      return {
+        id: 'auto-hide',
+        iconName: state.autoHideBar ? 'panel-top-open' : 'panel-top-close',
+        label: state.autoHideBar ? '固定显示顶栏 (Alt+H)' : '自动隐藏顶栏 (Alt+H)',
+        title: state.autoHideBar ? '固定显示顶栏' : '自动隐藏顶栏（Alt+H）',
+        active: Boolean(state.autoHideBar),
+        onClick: () => toggleAutoHideBar()
+      };
+    case 'theme':
+      return {
+        id: 'theme',
+        iconName: state.theme === 'dark' ? 'sun' : 'moon',
+        label: state.theme === 'dark' ? '切换为瑞士浅色主题' : '切换为暗炭深色主题',
+        title: state.theme === 'dark' ? '切换为浅色主题' : '切换为暗炭深色主题',
+        onClick: () => store.update((d) => { d.theme = d.theme === 'dark' ? 'light' : 'dark'; }, { reason: 'tabs-only' })
+      };
+    case 'fullscreen':
+      return {
+        id: 'fullscreen',
+        iconName: isFs ? 'minimize-2' : 'monitor',
+        label: isFs ? '退出扩展屏全屏' : '扩展屏全屏模式',
+        title: isFs ? '退出全屏' : '扩展屏全屏模式（隐藏所有浏览器栏）',
+        active: isFs,
+        onClick: () => toggleFullscreen()
+      };
+    case 'settings':
+      return {
+        id: 'settings',
+        iconName: 'sliders-horizontal',
+        label: '工作台设置与性能治理',
+        title: '工作台设置、顶栏自定义与性能治理',
+        onClick: () => openSettingsModal()
+      };
+    default:
+      return null;
+  }
+}
+
+function renderRightToolbar() {
+  const state = store.getState();
+  if (!state || !toolbarCustomEl) return;
+  const pinnedIds = Array.isArray(state.toolbarActions) ? state.toolbarActions : DEFAULT_TOOLBAR_ACTIONS;
+
+  toolbarCustomEl.innerHTML = '';
+  for (const id of pinnedIds) {
+    const desc = getToolbarActionDescriptor(id);
+    if (!desc) continue;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `icon-tool-btn more-btn-wrap ${desc.active ? 'active' : ''}`;
+    btn.title = desc.title;
+    btn.setAttribute('aria-label', desc.title);
+    btn.innerHTML = `${icon(desc.iconName, 15)}${desc.dot ? '<span class="more-dot"></span>' : ''}`;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      desc.onClick();
+    });
+    toolbarCustomEl.appendChild(btn);
+  }
+}
+
+function refreshSettingsMetrics() {
   const state = store.getState();
   if (!state) return;
   const stats = iframeManager.getStats(state);
-  $('memory-stats-row').textContent = `保活运行 ${stats.aliveCount} 页 · 休眠 ${stats.sleepingCount} 页 · 总计 ${stats.totalPages} 页`;
-  const limitLabel = state.maxAlivePages > 0 ? `${state.maxAlivePages} 页` : '不限制';
-  $('menu-alive-limit').textContent = `🧠 内存自动休眠上限：${limitLabel}`;
+  const aliveEl = $('stat-alive');
+  if (aliveEl) {
+    aliveEl.textContent = String(stats.aliveCount);
+    $('stat-sleep').textContent = String(stats.sleepingCount);
+    $('stat-heap').textContent = stats.shellHeapMb ? `${stats.shellHeapMb} MB` : '极低';
+    $('stat-temp-inline').textContent = String(stats.tempPages);
+  }
+}
+
+function renderMoreButtonBadge() {
+  const state = store.getState();
+  const ws = store.getActiveWorkspace();
+  const pinned = new Set(state?.toolbarActions || DEFAULT_TOOLBAR_ACTIONS);
+  const tempCnt = ws ? ws.pages.filter((p) => p.isTemp && !p.pinned).length : 0;
+  const showDot = tempCnt > 0 && !pinned.has('clean-temp');
+  $('btn-more-menu').innerHTML = `${icon('more-horizontal', 15)}${showDot ? '<span class="more-dot" title="有可清理的临时衍生页"></span>' : ''}`;
 }
 
 function renderShellFlags() {
   const state = store.getState();
   document.body.dataset.theme = state.theme || 'light';
   appEl.classList.toggle('auto-hide-bar', Boolean(state.autoHideBar));
-  $('btn-auto-hide').classList.toggle('active', Boolean(state.autoHideBar));
-  $('btn-auto-hide').textContent = state.autoHideBar ? '⌄' : '⌃';
-  updateMemoryStatsUI();
+
+  renderRightToolbar();
+  renderMoreButtonBadge();
+  refreshNavDriftUI();
+  refreshSettingsMetrics();
 }
 
-function renderWindowSwitchButton() {
-  const btn = $('btn-window-switch');
-  if (currentWindowType === 'popup') {
-    btn.classList.add('is-app-mode');
-    btn.textContent = '🌐 主浏览器';
-    btn.title = '一键切回带其他标签页的主浏览器窗口（保留底部任务栏）';
-  } else {
-    btn.classList.remove('is-app-mode');
-    btn.textContent = '🪟 隐藏地址栏';
-    btn.title = '切换为无地址栏、无书签栏的纯净独立最大化窗口（完整保留底部 Windows 任务栏）';
+function refreshNavDriftUI() {
+  const homeBtn = $('btn-nav-home');
+  const ws = store.getActiveWorkspace();
+  if (!ws || isStartPageVisible) {
+    homeBtn.classList.add('hidden');
+    return;
   }
+  const activePane = findPane(ws.layout, ws.activePaneId) || findPane(ws.layout, null);
+  const page = activePane?.pageId ? ws.pages.find((p) => p.id === activePane.pageId) : null;
+  if (!page) {
+    homeBtn.classList.add('hidden');
+    return;
+  }
+  const live = iframeManager.getLiveNav(page.id);
+  const drifted = live?.url && extractResourceIdentity(live.url) !== extractResourceIdentity(page.url);
+  homeBtn.classList.toggle('hidden', !drifted);
 }
 
 /**
- * 渲染顶部容器胶囊条
+ * 渲染左上角极简下拉空间切换胶囊（仅占 ~115px，无论建多少空间绝不挤占标签区）
  */
-function renderWorkspaces() {
+function renderWorkspaceTrigger() {
+  const activeWs = store.getActiveWorkspace();
+  if (!activeWs) return;
+  wsDropdownBtnEl.innerHTML = `
+    ${icon(activeWs.icon || 'layout-dashboard', 13, 'ws-switcher-ico')}
+    <span class="ws-switcher-name">${escapeHtml(activeWs.name)}</span>
+    ${icon('chevron-down', 12, 'ws-switcher-caret')}
+  `;
+}
+
+function openWorkspaceDropdown() {
+  const wasOpen = !wsDropdownEl.classList.contains('hidden');
+  closeFloatingMenus();
+  if (wasOpen) return;
+
   const state = store.getState();
   const activeWs = store.getActiveWorkspace();
-  workspaceStripEl.innerHTML = '';
 
+  wsDropdownEl.innerHTML = `
+    <div class="ws-drop-head">
+      <span>工作空间 (${state.workspaces.length})</span>
+      <span>${state.savedSnapshots?.length || 0} 封存专题</span>
+    </div>
+    <div class="ws-drop-list"></div>
+    <div class="ws-drop-foot">
+      <button type="button" class="js-ws-new">${icon('plus', 13)} 新建空间</button>
+      <button type="button" class="js-ws-archive">${icon('archive', 13)} 封存专题</button>
+    </div>
+  `;
+
+  const listEl = wsDropdownEl.querySelector('.ws-drop-list');
   for (const ws of state.workspaces) {
-    const chip = document.createElement('button');
-    chip.type = 'button';
-    chip.className = `ws-chip ${ws.id === activeWs?.id ? 'active' : ''}`;
-    chip.title = `${ws.name}（右键编辑或删除）`;
-    chip.innerHTML = `
-      <span>${escapeHtml(ws.icon || '📊')}</span>
-      <span>${escapeHtml(ws.name)}</span>
-      <span class="ws-chip-count">${ws.pages.length}</span>
+    const row = document.createElement('div');
+    row.className = `ws-drop-row ${ws.id === activeWs?.id ? 'active' : ''}`;
+    row.innerHTML = `
+      ${icon(ws.icon || 'layout-dashboard', 14)}
+      <span class="ws-drop-name">${escapeHtml(ws.name)}</span>
+      <span class="ws-drop-cnt">${ws.pages.length}</span>
+      <div class="ws-drop-actions">
+        <button type="button" class="pane-btn js-ws-edit" title="编辑">${icon('pencil', 12)}</button>
+        ${state.workspaces.length > 1 ? `<button type="button" class="pane-btn danger js-ws-del" title="删除">${icon('trash-2', 12)}</button>` : ''}
+      </div>
     `;
 
-    chip.addEventListener('click', () => {
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('.js-ws-edit')) {
+        e.stopPropagation();
+        closeFloatingMenus();
+        openWorkspaceModal(ws);
+        return;
+      }
+      if (e.target.closest('.js-ws-del')) {
+        e.stopPropagation();
+        closeFloatingMenus();
+        deleteWorkspace(ws.id);
+        return;
+      }
+      closeFloatingMenus();
       if (state.activeWorkspaceId !== ws.id) {
         maximizedPaneId = null;
-        store.update((draft) => {
-          draft.activeWorkspaceId = ws.id;
-        });
+        lastLayoutSignature = '';
+        store.update((draft) => { draft.activeWorkspaceId = ws.id; });
       }
     });
-
-    chip.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      openContextMenu(e.clientX, e.clientY, [
-        { label: '✎ 重命名 / 换图标', onClick: () => openWorkspaceModal(ws) },
-        ...(state.workspaces.length > 1
-          ? [{ label: '✕ 删除此容器', danger: true, onClick: () => deleteWorkspace(ws.id) }]
-          : [])
-      ]);
-    });
-
-    workspaceStripEl.appendChild(chip);
+    listEl.appendChild(row);
   }
+
+  wsDropdownEl.querySelector('.js-ws-new').addEventListener('click', () => {
+    closeFloatingMenus();
+    openWorkspaceModal(null);
+  });
+  wsDropdownEl.querySelector('.js-ws-archive').addEventListener('click', () => {
+    closeFloatingMenus();
+    openArchiveModal('snapshots');
+  });
+
+  wsDropdownEl.classList.remove('hidden');
+  appEl.classList.add('bar-pinned-open');
 }
 
 /**
- * 渲染顶部页面标签条（支持拖拽排序、拖入窗格分裂、双击改名、中键休眠、右键全菜单）
+ * 右上角精工收纳菜单（自动收纳未固定到顶栏的快捷操作，附一键自定义顶栏入口）
+ */
+function openMoreMenu() {
+  const wasOpen = !moreDropdownEl.classList.contains('hidden');
+  closeFloatingMenus();
+  if (wasOpen) return;
+
+  const state = store.getState();
+  const pinnedSet = new Set(state.toolbarActions || DEFAULT_TOOLBAR_ACTIONS);
+  const items = [];
+
+  const groups = [
+    ['home', 'palette', 'absorb', 'split-h', 'split-v'],
+    ['clean-temp', 'sleep-bg', 'archive'],
+    ['auto-hide', 'theme', 'fullscreen']
+  ];
+
+  for (const group of groups) {
+    let addedInGroup = 0;
+    for (const id of group) {
+      if (pinnedSet.has(id)) continue;
+      const desc = getToolbarActionDescriptor(id);
+      if (desc) {
+        items.push(desc);
+        addedInGroup += 1;
+      }
+    }
+    if (addedInGroup > 0) items.push({ divider: true });
+  }
+
+  items.push({
+    iconName: currentWindowType === 'popup' ? 'globe' : 'app-window',
+    label: currentWindowType === 'popup' ? '切回普通主浏览器窗口' : '弹出无地址栏纯净窗口',
+    onClick: async () => {
+      if (currentWindowType === 'popup') {
+        await chrome.runtime.sendMessage({ type: MSG.FOCUS_MAIN_BROWSER });
+      } else {
+        await store.flush();
+        await chrome.runtime.sendMessage({ type: MSG.DETACH_TO_APP_WINDOW });
+      }
+    }
+  });
+
+  items.push({
+    iconName: 'settings-2',
+    label: '自定义顶栏右侧按钮...',
+    onClick: () => openSettingsModal('toolbar')
+  });
+
+  if (!pinnedSet.has('settings')) {
+    items.push(getToolbarActionDescriptor('settings'));
+  }
+
+  moreDropdownEl.innerHTML = '';
+  for (const item of items) {
+    if (!item) continue;
+    if (item.divider) {
+      const div = document.createElement('div');
+      div.className = 'menu-divider';
+      moreDropdownEl.appendChild(div);
+      continue;
+    }
+    const btn = document.createElement('button');
+    btn.className = 'menu-item';
+    btn.innerHTML = `${icon(item.iconName, 14)}<span>${escapeHtml(item.label)}</span>${item.badge ? `<span class="menu-badge">${escapeHtml(item.badge)}</span>` : ''}`;
+    btn.addEventListener('click', () => {
+      closeFloatingMenus();
+      item.onClick();
+    });
+    moreDropdownEl.appendChild(btn);
+  }
+
+  moreDropdownEl.style.right = '8px';
+  moreDropdownEl.style.top = '42px';
+  moreDropdownEl.classList.remove('hidden');
+  appEl.classList.add('bar-pinned-open');
+}
+
+/**
+ * 构建工作空间内的多层血缘树索引（支持 L1 看板 -> L2 数据源 -> L3 上游数据集/ETL -> L4）
+ */
+function buildLineageTree(pages) {
+  const pageById = new Map(pages.map((p) => [p.id, p]));
+  const childrenMap = new Map();
+  const topLevelPages = [];
+
+  for (const p of pages) {
+    if (p.parentPageId && pageById.has(p.parentPageId) && p.parentPageId !== p.id) {
+      if (!childrenMap.has(p.parentPageId)) childrenMap.set(p.parentPageId, []);
+      childrenMap.get(p.parentPageId).push(p);
+    } else {
+      topLevelPages.push(p);
+    }
+  }
+
+  function getDescendants(rootId) {
+    const out = [];
+    const visited = new Set([rootId]);
+    const walk = (pid, depth) => {
+      for (const child of childrenMap.get(pid) || []) {
+        if (visited.has(child.id)) continue;
+        visited.add(child.id);
+        out.push({ page: child, depth });
+        walk(child.id, depth + 1);
+      }
+    };
+    walk(rootId, 1);
+    return out;
+  }
+
+  function getBreadcrumbFromRoot(targetId, rootId) {
+    const chain = [];
+    const visited = new Set();
+    let cur = pageById.get(targetId);
+    while (cur && cur.id !== rootId && !visited.has(cur.id)) {
+      visited.add(cur.id);
+      chain.unshift(cur);
+      cur = cur.parentPageId ? pageById.get(cur.parentPageId) : null;
+    }
+    return chain;
+  }
+
+  function getRootId(pageId) {
+    const visited = new Set();
+    let cur = pageById.get(pageId);
+    let lastId = pageId;
+    while (cur && !visited.has(cur.id)) {
+      visited.add(cur.id);
+      lastId = cur.id;
+      cur = cur.parentPageId && pageById.has(cur.parentPageId) ? pageById.get(cur.parentPageId) : null;
+    }
+    return lastId;
+  }
+
+  return { pageById, childrenMap, topLevelPages, getDescendants, getBreadcrumbFromRoot, getRootId };
+}
+
+/**
+ * 渲染防裂变页面标签条（顶栏主角，82%+ 宽敞视野；支持 L1 主看板 + L2/L3 多层面包屑链路）
  */
 function renderPageStrip() {
   const ws = store.getActiveWorkspace();
@@ -157,28 +585,40 @@ function renderPageStrip() {
   if (!ws) return;
 
   if (ws.pages.length === 0) {
-    pageStripEl.innerHTML = '<span class="page-strip-empty">点击 + 粘贴网址，或点 ⬇ 吸入已打开的 BI / 飞书标签页</span>';
+    pageStripEl.innerHTML = '<span class="page-strip-empty">点击 + 输入网址 / 搜书签，或按 Alt+K 极速检索</span>';
     return;
   }
 
-  const visiblePageIds = new Set(collectPanes(ws.layout).map((p) => p.pageId).filter(Boolean));
+  const visiblePageIds = isStartPageVisible
+    ? new Set()
+    : new Set(collectPanes(ws.layout).map((p) => p.pageId).filter(Boolean));
+  const { topLevelPages, getDescendants, getBreadcrumbFromRoot } = buildLineageTree(ws.pages);
 
-  ws.pages.forEach((page, index) => {
+  topLevelPages.forEach((page, index) => {
+    const descendants = getDescendants(page.id);
+    const activeDesc = descendants.find((d) => visiblePageIds.has(d.page.id))?.page || null;
     const isSleeping = iframeManager.isSleeping(page.id);
-    const isLoading = iframeManager.isLoading(page.id);
+    const isLoading = iframeManager.isLoading(page.id) || descendants.some((d) => iframeManager.isLoading(d.page.id));
     const isLive = iframeManager.isAlive(page.id);
     const inView = visiblePageIds.has(page.id);
+    const cleanTitle = cleanPageTitle(page.title, getHostname(page.url));
 
     const tab = document.createElement('div');
-    tab.className = `page-tab ${inView ? 'in-view' : ''} ${isSleeping ? 'sleeping' : ''}`;
+    tab.className = [
+      'page-tab',
+      inView ? 'in-view' : '',
+      !inView && activeDesc ? 'child-in-view' : '',
+      isSleeping && !activeDesc ? 'sleeping' : '',
+      page.isTemp && !page.pinned ? 'is-temp' : ''
+    ].filter(Boolean).join(' ');
     tab.draggable = true;
     tab.dataset.pageId = page.id;
-    tab.title = `${page.title}\n${page.url}\n单击切换 · 双击改名 · 中键休眠 · 拖到窗格边缘自动分裂`;
+    tab.title = `${cleanTitle}\n${page.url}${descendants.length ? `\n含 ${descendants.length} 个衍生子页（点击本标签随时回到主看板）` : ''}`;
 
-    const firstChar = (page.title || getHostname(page.url) || 'W').slice(0, 1).toUpperCase();
+    const firstChar = (cleanTitle || 'W').slice(0, 1).toUpperCase();
     let leadingHtml = '';
     if (isLoading) {
-      leadingHtml = '<span class="page-spinner" title="正在加载..."></span>';
+      leadingHtml = '<span class="page-spinner"></span>';
     } else if (page.favIconUrl) {
       leadingHtml = `<img class="page-favicon" src="${escapeHtml(page.favIconUrl)}" alt="" />`;
     } else {
@@ -187,10 +627,11 @@ function renderPageStrip() {
 
     tab.innerHTML = `
       ${leadingHtml}
-      ${page.pinned ? '<span class="page-pin-mark" title="已钉住，不参与自动休眠">📌</span>' : ''}
-      <span class="page-tab-title">${escapeHtml(page.title)}</span>
+      ${page.pinned ? icon('pin', 11, 'page-pin-icon') : ''}
+      <span class="page-tab-title">${escapeHtml(cleanTitle)}</span>
+      ${descendants.length > 0 ? `<button type="button" class="child-count-btn" title="展开 ${descendants.length} 个多层衍生数据源/ETL">${icon('git-branch', 10)}<span>${descendants.length}</span></button>` : ''}
       ${isLive && !isLoading ? '<span class="page-live-dot" title="后台保活中"></span>' : ''}
-      <button class="page-tab-close" title="移除页面">✕</button>
+      <button type="button" class="page-tab-close" title="移除页面">${icon('x', 11)}</button>
     `;
 
     const img = tab.querySelector('img.page-favicon');
@@ -203,7 +644,14 @@ function renderPageStrip() {
       });
     }
 
-    // 拖拽：既可用于顶栏排序，也可直接拖入下方窗格触发五区自动分裂
+    const childBtn = tab.querySelector('.child-count-btn');
+    if (childBtn) {
+      childBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openChildrenPopover(childBtn, ws, page, descendants, visiblePageIds);
+      });
+    }
+
     tab.addEventListener('dragstart', (e) => {
       e.dataTransfer.setData('application/x-panebox-page', page.id);
       e.dataTransfer.setData('application/x-panebox-tab-index', String(index));
@@ -222,112 +670,315 @@ function renderPageStrip() {
     tab.addEventListener('dragleave', () => tab.classList.remove('tab-drop-target'));
     tab.addEventListener('drop', (e) => {
       tab.classList.remove('tab-drop-target');
-      const fromIdxRaw = e.dataTransfer.getData('application/x-panebox-tab-index');
-      if (fromIdxRaw === '') return;
+      const fromId = e.dataTransfer.getData('application/x-panebox-page');
+      if (!fromId || fromId === page.id) return;
       e.preventDefault();
-      const fromIdx = Number(fromIdxRaw);
-      if (Number.isInteger(fromIdx) && fromIdx !== index && fromIdx >= 0 && fromIdx < ws.pages.length) {
-        store.update((draft) => {
-          const targetWs = draft.workspaces.find((w) => w.id === ws.id);
-          if (!targetWs) return;
+      store.update((draft) => {
+        const targetWs = draft.workspaces.find((w) => w.id === ws.id);
+        if (!targetWs) return;
+        const fromIdx = targetWs.pages.findIndex((p) => p.id === fromId);
+        const toIdx = targetWs.pages.findIndex((p) => p.id === page.id);
+        if (fromIdx >= 0 && toIdx >= 0 && fromIdx !== toIdx) {
           const [moved] = targetWs.pages.splice(fromIdx, 1);
-          targetWs.pages.splice(index, 0, moved);
-        }, { reason: 'tabs-only' });
-      }
+          targetWs.pages.splice(toIdx, 0, moved);
+        }
+      }, { reason: 'tabs-only' });
     });
 
-    // 单击切换 / 关闭按钮
     tab.addEventListener('click', (e) => {
       if (e.target.closest('.page-tab-close')) {
         e.stopPropagation();
         deletePage(page.id);
         return;
       }
-      openPageInWorkspace(ws.id, page.id);
+      if (e.target.closest('.child-count-btn')) return;
+      openPageInWorkspace(ws.id, page.id, null, { restoreIfDrifted: true });
     });
 
-    // 双击原地改名
     tab.addEventListener('dblclick', (e) => {
-      if (e.target.closest('.page-tab-close')) return;
+      if (e.target.closest('button')) return;
       promptRenamePage(ws.id, page);
     });
 
-    // 鼠标中键快速休眠 / 唤醒
     tab.addEventListener('auxclick', (e) => {
       if (e.button === 1) {
         e.preventDefault();
-        if (isSleeping) {
-          iframeManager.wakePage(page.id);
-          renderAll();
-        } else {
-          iframeManager.sleepPage(page.id);
-          renderAll();
-          showToast(`「${page.title}」已休眠释放内存`);
-        }
+        togglePageSleep(page);
       }
     });
 
-    // 右键菜单
     tab.addEventListener('contextmenu', (e) => {
       e.preventDefault();
-      openContextMenu(e.clientX, e.clientY, [
-        { label: '◫ 向右分屏打开', onClick: () => splitActiveWithPage('right', page.id) },
-        { label: '⬓ 向下分屏打开', onClick: () => splitActiveWithPage('bottom', page.id) },
-        { divider: true },
-        {
-          label: '↻ 立即刷新',
-          onClick: () => {
-            iframeManager.wakePage(page.id);
-            iframeManager.reloadPage(page.id);
-            renderAll();
-          }
-        },
-        {
-          label: `⏱ 定时刷新（当前：${formatRefreshLabel(page.refreshSec)}）`,
-          onClick: () => cyclePageRefresh(ws.id, page.id)
-        },
-        {
-          label: page.pinned ? '📌 取消钉住（允许自动休眠）' : '📌 钉住保活（不自动休眠）',
-          onClick: () => {
-            store.update((draft) => {
-              const target = draft.workspaces.find((w) => w.id === ws.id)?.pages.find((p) => p.id === page.id);
-              if (target) target.pinned = !target.pinned;
-            }, { reason: 'tabs-only' });
-            showToast(page.pinned ? '已取消钉住' : '已钉住，该看板不会被自动休眠');
-          }
-        },
-        { label: '✎ 自定义简短别名', onClick: () => promptRenamePage(ws.id, page) },
-        {
-          label: isSleeping ? '⚡ 唤醒页面' : '💤 休眠释放内存',
-          onClick: () => {
-            if (isSleeping) {
-              iframeManager.wakePage(page.id);
-            } else {
-              iframeManager.sleepPage(page.id);
-              showToast(`「${page.title}」已休眠`);
-            }
-            renderAll();
-          }
-        },
-        {
-          label: '↗ 在独立标签页打开',
-          onClick: () => chrome.tabs.create({ url: page.url, active: true })
-        },
-        { divider: true },
-        { label: '✕ 移除此页面', danger: true, onClick: () => deletePage(page.id) }
-      ]);
+      openPageContextMenu(e.clientX, e.clientY, ws, page);
     });
 
     pageStripEl.appendChild(tab);
+
+    // 正在查看 L2/L3 衍生子页时，在主看板右侧紧贴展示面包屑链路（点击任意中间层秒回该层，点 × 退回上一层）
+    if (activeDesc) {
+      const chain = getBreadcrumbFromRoot(activeDesc.id, page.id);
+      chain.forEach((crumb, crumbIdx) => {
+        const isCurrent = crumbIdx === chain.length - 1;
+        const crumbTitle = cleanPageTitle(crumb.title, getHostname(crumb.url));
+        const fallbackParentId = crumb.parentPageId || page.id;
+
+        const childTab = document.createElement('div');
+        childTab.className = `active-child-tab ${isCurrent ? 'current' : 'ancestor'}`;
+        childTab.draggable = true;
+        childTab.title = isCurrent
+          ? `L${crumbIdx + 2} 当前子页：${crumbTitle}\n${crumb.url}\n拖到右边缘可分屏对照`
+          : `L${crumbIdx + 2} 上一级：${crumbTitle}\n点击返回此层`;
+        childTab.innerHTML = `
+          ${icon(crumbIdx === 0 ? 'corner-down-right' : 'chevron-right', 12)}
+          <span class="page-tab-title">${escapeHtml(crumbTitle)}</span>
+          ${isCurrent ? `<button type="button" class="active-child-close" title="关闭并返回上一层">${icon('x', 11)}</button>` : ''}
+        `;
+
+        childTab.addEventListener('dragstart', (e) => {
+          e.dataTransfer.setData('application/x-panebox-page', crumb.id);
+          e.dataTransfer.effectAllowed = 'copyMove';
+          document.body.classList.add('dragging-page');
+        });
+        childTab.addEventListener('dragend', () => document.body.classList.remove('dragging-page'));
+
+        childTab.addEventListener('click', (e) => {
+          if (e.target.closest('.active-child-close')) {
+            e.stopPropagation();
+            deletePage(crumb.id, fallbackParentId);
+            return;
+          }
+          if (isCurrent) {
+            openChildrenPopover(childTab, ws, page, descendants, visiblePageIds);
+          } else {
+            openPageInWorkspace(ws.id, crumb.id, null, { restoreIfDrifted: true });
+          }
+        });
+
+        childTab.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          openPageContextMenu(e.clientX, e.clientY, ws, crumb);
+        });
+
+        pageStripEl.appendChild(childTab);
+      });
+    }
   });
 }
 
+function openChildrenPopover(anchorEl, ws, parentPage, descendants, visiblePageIds) {
+  closeFloatingMenus();
+  const rect = anchorEl.getBoundingClientRect();
+  childrenPopoverEl.style.left = `${Math.max(10, Math.min(rect.left - 80, window.innerWidth - 352))}px`;
+
+  const parentTitle = cleanPageTitle(parentPage.title, getHostname(parentPage.url));
+  const parentActive = visiblePageIds.has(parentPage.id);
+  const parentLive = iframeManager.isAlive(parentPage.id);
+
+  childrenPopoverEl.innerHTML = `
+    <div class="children-pop-head">
+      <span>${escapeHtml(parentTitle)} 血缘链路 (${descendants.length})</span>
+      <button type="button" class="text-link-btn js-open-parent">回到主看板</button>
+    </div>
+    <div class="children-pop-list"></div>
+    <div class="children-pop-foot">
+      <span class="hint-text">L1 主看板 → L2 数据源 → L3 上游/ETL</span>
+      <button type="button" class="text-link-btn js-clean-children">${icon('eraser', 12)} 清理临时页</button>
+    </div>
+  `;
+
+  childrenPopoverEl.querySelector('.js-open-parent').addEventListener('click', () => {
+    closeFloatingMenus();
+    openPageInWorkspace(ws.id, parentPage.id, null, { restoreIfDrifted: true });
+  });
+
+  childrenPopoverEl.querySelector('.js-clean-children').addEventListener('click', () => {
+    closeFloatingMenus();
+    const descIds = new Set(descendants.map((d) => d.page.id));
+    let cleaned = 0;
+    store.update((draft) => {
+      const targetWs = draft.workspaces.find((w) => w.id === ws.id);
+      if (!targetWs) return;
+      const keep = [];
+      for (const p of targetWs.pages) {
+        if (descIds.has(p.id) && !p.pinned) {
+          iframeManager.disposePage(p.id);
+          targetWs.layout = clearPageFromLayout(targetWs.layout, p.id);
+          draft.archivedPages.unshift({
+            id: uid('arc'),
+            title: cleanPageTitle(p.title, getHostname(p.url)),
+            url: p.url,
+            favIconUrl: p.favIconUrl || '',
+            workspaceName: targetWs.name,
+            archivedAt: Date.now()
+          });
+          cleaned += 1;
+        } else {
+          keep.push(p);
+        }
+      }
+      targetWs.pages = keep;
+      const activePane = findPane(targetWs.layout, targetWs.activePaneId);
+      if (activePane && !activePane.pageId) {
+        iframeManager.wakePage(parentPage.id);
+        targetWs.layout = assignPageToPane(targetWs.layout, activePane.id, parentPage.id);
+      }
+    });
+    showToast(cleaned > 0 ? `已归档清理 ${cleaned} 个衍生子页` : '没有可清理的未钉住子页');
+  });
+
+  const listEl = childrenPopoverEl.querySelector('.children-pop-list');
+
+  // 置顶 L1 主看板行，确保随时一键清晰返回原始看板
+  const rootRow = document.createElement('div');
+  rootRow.className = `child-row child-row-root ${parentActive ? 'active' : ''}`;
+  rootRow.innerHTML = `
+    ${icon('layout-dashboard', 13)}
+    <div class="child-row-info">
+      <div class="child-row-title" title="${escapeHtml(parentTitle)}"><span class="level-tag">主看板</span>${escapeHtml(parentTitle)}</div>
+      <div class="child-row-host">${escapeHtml(getHostname(parentPage.url))}${parentLive ? ' · 运行中' : ' · 休眠'}</div>
+    </div>
+    <div class="child-row-actions">
+      <button type="button" class="pane-btn js-root-reset" title="刷新并复位回原看板">${icon('refresh-cw', 12)}</button>
+    </div>
+  `;
+  rootRow.addEventListener('click', (e) => {
+    if (e.target.closest('button')) return;
+    closeFloatingMenus();
+    openPageInWorkspace(ws.id, parentPage.id, null, { restoreIfDrifted: true });
+  });
+  rootRow.querySelector('.js-root-reset').addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeFloatingMenus();
+    openPageInWorkspace(ws.id, parentPage.id, null, { forceReload: true });
+    showToast(`已复位主看板「${parentTitle}」`);
+  });
+  listEl.appendChild(rootRow);
+
+  for (const { page: child, depth } of descendants) {
+    const isActive = visiblePageIds.has(child.id);
+    const isLive = iframeManager.isAlive(child.id);
+    const cTitle = cleanPageTitle(child.title, getHostname(child.url));
+    const indentPx = Math.min(depth - 1, 3) * 14;
+    const row = document.createElement('div');
+    row.className = `child-row ${isActive ? 'active' : ''}`;
+    row.style.paddingLeft = `${8 + indentPx}px`;
+    row.innerHTML = `
+      ${icon('corner-down-right', 13)}
+      <div class="child-row-info">
+        <div class="child-row-title" title="${escapeHtml(cTitle)}"><span class="level-tag subtle">L${depth + 1}</span>${escapeHtml(cTitle)}</div>
+        <div class="child-row-host">${escapeHtml(getHostname(child.url))}${isLive ? ' · 运行中' : ' · 休眠'}</div>
+      </div>
+      <div class="child-row-actions">
+        <button type="button" class="pane-btn js-child-split" title="在右侧分屏对照打开">${icon('columns-2', 13)}</button>
+        <button type="button" class="pane-btn js-child-promote" title="提升为独立主标签">${icon('pin', 13)}</button>
+        <button type="button" class="pane-btn danger js-child-del" title="移除此子页">${icon('x', 13)}</button>
+      </div>
+    `;
+
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('button')) return;
+      closeFloatingMenus();
+      openPageInWorkspace(ws.id, child.id, null, { restoreIfDrifted: true });
+    });
+    row.querySelector('.js-child-split').addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeFloatingMenus();
+      splitActiveWithPage('right', child.id);
+    });
+    row.querySelector('.js-child-promote').addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeFloatingMenus();
+      store.update((draft) => {
+        const target = draft.workspaces.find((w) => w.id === ws.id)?.pages.find((p) => p.id === child.id);
+        if (target) {
+          target.parentPageId = null;
+          target.isTemp = false;
+        }
+      });
+      showToast(`已将「${cTitle}」提升为独立主标签`);
+    });
+    row.querySelector('.js-child-del').addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeFloatingMenus();
+      deletePage(child.id, child.parentPageId || parentPage.id);
+    });
+
+    listEl.appendChild(row);
+  }
+
+  childrenPopoverEl.classList.remove('hidden');
+  appEl.classList.add('bar-pinned-open');
+}
+
+function openPageContextMenu(x, y, ws, page) {
+  const isSleeping = iframeManager.isSleeping(page.id);
+  openContextMenu(x, y, [
+    { iconName: 'columns-2', label: '向右分屏对照', onClick: () => splitActiveWithPage('right', page.id) },
+    { iconName: 'rows-2', label: '向下分屏对照', onClick: () => splitActiveWithPage('bottom', page.id) },
+    { divider: true },
+    {
+      iconName: 'refresh-cw',
+      label: '立即刷新',
+      onClick: () => {
+        iframeManager.wakePage(page.id);
+        iframeManager.reloadPage(page.id);
+        renderAll();
+      }
+    },
+    {
+      iconName: 'clock',
+      label: `定时刷新（当前：${formatRefreshLabel(page.refreshSec)}）`,
+      onClick: () => cyclePageRefresh(ws.id, page.id)
+    },
+    {
+      iconName: page.pinned ? 'pin-off' : 'pin',
+      label: page.pinned ? '取消常驻钉住' : '钉住为核心常驻（不自动休眠/清理）',
+      onClick: () => {
+        store.update((draft) => {
+          const target = draft.workspaces.find((w) => w.id === ws.id)?.pages.find((p) => p.id === page.id);
+          if (target) {
+            target.pinned = !target.pinned;
+            if (target.pinned) target.isTemp = false;
+          }
+        }, { reason: 'tabs-only' });
+        showToast(page.pinned ? '已取消常驻钉住' : '已设为常驻核心页');
+      }
+    },
+    { iconName: 'pencil', label: '自定义简短别名', onClick: () => promptRenamePage(ws.id, page) },
+    {
+      iconName: isSleeping ? 'zap' : 'power',
+      label: isSleeping ? '唤醒此页面' : '休眠释放内存',
+      onClick: () => togglePageSleep(page)
+    },
+    {
+      iconName: 'external-link',
+      label: '在普通浏览器标签页打开',
+      onClick: () => chrome.runtime.sendMessage({ type: 'OPEN_EXTERNAL_BYPASS', url: page.url })
+    },
+    { divider: true },
+    { iconName: 'trash-2', label: '移除此页面', danger: true, onClick: () => deletePage(page.id) }
+  ]);
+}
+
+function togglePageSleep(page) {
+  if (iframeManager.isSleeping(page.id)) {
+    iframeManager.wakePage(page.id);
+    lastLayoutSignature = '';
+    renderAll();
+  } else {
+    iframeManager.sleepPage(page.id);
+    lastLayoutSignature = '';
+    renderAll();
+    showToast(`「${cleanPageTitle(page.title)}」已彻底休眠释放内存`);
+  }
+}
+
 function promptRenamePage(wsId, page) {
-  const nextName = prompt('为该页面设置简短别名：', page.title);
+  const nextName = prompt('设置页面简短别名：', cleanPageTitle(page.title));
   if (nextName && nextName.trim()) {
     store.update((draft) => {
       const target = draft.workspaces.find((w) => w.id === wsId)?.pages.find((p) => p.id === page.id);
-      if (target) target.title = nextName.trim().slice(0, 80);
+      if (target) target.title = nextName.trim().slice(0, 64);
     });
   }
 }
@@ -341,48 +992,118 @@ function cyclePageRefresh(wsId, pageId) {
     target.refreshSec = REFRESH_PRESETS[(idx + 1) % REFRESH_PRESETS.length];
     nextSec = target.refreshSec;
   });
-  showToast(nextSec ? `已设为每 ${formatRefreshLabel(nextSec)} 自动刷新（仅可见时刷新）` : '已关闭定时刷新');
+  showToast(nextSec ? `已设为每 ${formatRefreshLabel(nextSec)} 自动刷新（后台暂停）` : '已关闭定时刷新');
 }
 
-function openPageInWorkspace(wsId, pageId, targetPaneId = null) {
+function openPageInWorkspace(wsId, pageId, targetPaneId = null, options = {}) {
+  const { restoreIfDrifted = false, forceReload = false } = options;
+  if (isStartPageVisible) {
+    isStartPageVisible = false;
+    clearTimeout(prewarmTimer);
+    startPage?.hide();
+    lastLayoutSignature = '';
+  }
+
+  // 双保险：若用户切回主看板/父级页，但该 iframe 内部曾因 SPA 跳转发生偏离，立刻自动复位回原始页面！
+  let shouldAutoReset = forceReload;
+  if (!shouldAutoReset && restoreIfDrifted) {
+    const found = store.findPageById(pageId);
+    const live = iframeManager.getLiveNav(pageId);
+    if (found && live?.url && extractResourceIdentity(live.url) !== extractResourceIdentity(found.page.url)) {
+      shouldAutoReset = true;
+    }
+  }
+
   iframeManager.wakePage(pageId);
   store.update((draft) => {
     draft.activeWorkspaceId = wsId;
     const ws = draft.workspaces.find((w) => w.id === wsId);
     if (!ws) return;
+    const targetPage = ws.pages.find((p) => p.id === pageId);
+    if (targetPage) targetPage.lastVisitedAt = Date.now();
+
+    const existingVisible = collectPanes(ws.layout).find((p) => p.pageId === pageId);
+    if (existingVisible && !targetPaneId) {
+      ws.activePaneId = existingVisible.id;
+      return;
+    }
+
     const paneId = targetPaneId || ws.activePaneId || collectPanes(ws.layout)[0]?.id;
     if (paneId) {
       ws.layout = assignPageToPane(ws.layout, paneId, pageId);
       ws.activePaneId = paneId;
     }
   });
+
+  if (shouldAutoReset) {
+    iframeManager.markSplitCooldown(pageId, 2600);
+    iframeManager.reloadPage(pageId);
+    refreshNavDriftUI();
+  }
 }
 
 function addPageToActiveWorkspace(rawUrl, title = '', targetPaneId = null, zone = 'center', favIconUrl = '') {
-  const url = normalizeUrl(rawUrl);
-  if (!url) {
-    showToast('请输入有效的 http(s) 网址');
-    return null;
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return null;
+
+  if (isStartPageVisible) {
+    isStartPageVisible = false;
+    clearTimeout(prewarmTimer);
+    startPage?.hide();
+    lastLayoutSignature = '';
   }
 
+  const normalized = normalizeUrl(trimmed);
+  const url = normalized || buildSearchUrl(trimmed, store.getState()?.searchEngine || 'bing');
+  const resolvedTitle = title || (normalized ? getHostname(url) : `搜索: ${trimmed}`);
+  const key = dedupKey(url);
+
   let resultPage = null;
+  let dedupHit = false;
+
   store.update((draft) => {
+    for (const ws of draft.workspaces) {
+      const hit = ws.pages.find((p) => dedupKey(p.url) === key);
+      if (hit) {
+        resultPage = hit;
+        dedupHit = true;
+        hit.lastVisitedAt = Date.now();
+        draft.activeWorkspaceId = ws.id;
+        iframeManager.wakePage(hit.id);
+
+        const paneId = targetPaneId || ws.activePaneId || collectPanes(ws.layout)[0]?.id;
+        if (paneId) {
+          if (zone && zone !== 'center') {
+            maximizedPaneId = null;
+            const res = splitPane(ws.layout, paneId, zone, hit.id);
+            ws.layout = res.layout;
+            if (res.newPaneId) ws.activePaneId = res.newPaneId;
+          } else {
+            ws.layout = assignPageToPane(ws.layout, paneId, hit.id);
+            ws.activePaneId = paneId;
+          }
+        }
+        return;
+      }
+    }
+
     const ws = draft.workspaces.find((w) => w.id === draft.activeWorkspaceId) || draft.workspaces[0];
     if (!ws) return;
 
-    let page = ws.pages.find((p) => p.url === url);
-    if (!page) {
-      page = {
-        id: uid('pg'),
-        title: String(title || getHostname(url)).trim().slice(0, 80),
-        url,
-        favIconUrl,
-        refreshSec: 0,
-        pinned: false,
-        createdAt: Date.now()
-      };
-      ws.pages.push(page);
-    }
+    const now = Date.now();
+    const page = {
+      id: uid('pg'),
+      title: cleanPageTitle(resolvedTitle, getHostname(url)),
+      url,
+      favIconUrl,
+      refreshSec: 0,
+      pinned: false,
+      isTemp: false,
+      parentPageId: null,
+      createdAt: now,
+      lastVisitedAt: now
+    };
+    ws.pages.push(page);
     resultPage = page;
     iframeManager.wakePage(page.id);
 
@@ -400,6 +1121,7 @@ function addPageToActiveWorkspace(rawUrl, title = '', targetPaneId = null, zone 
     }
   });
 
+  if (dedupHit) showToast('该页面已存在，已自动去重并跳转');
   return resultPage;
 }
 
@@ -448,12 +1170,80 @@ function handlePaneDrop({ type, pageId, url, paneId, zone }) {
 }
 
 /**
- * 渲染主舞台分屏布局树
+ * 布局拓扑签名：当分屏结构与空/休眠态未变化时，跳过整树 DOM 销毁重建，切页 < 1ms！
  */
+function computeLayoutSignature(ws) {
+  if (!ws) return '';
+  if (maximizedPaneId) {
+    const p = findPane(ws.layout, maximizedPaneId);
+    const kind = !p?.pageId ? 'empty' : (iframeManager.isSleeping(p.pageId) ? `sleep:${p.pageId}` : 'live');
+    return `max:${maximizedPaneId}:${kind}`;
+  }
+  function walk(node) {
+    if (!node) return '';
+    if (node.type === 'pane') {
+      const kind = !node.pageId ? 'empty' : (iframeManager.isSleeping(node.pageId) ? `sleep:${node.pageId}` : 'live');
+      return `P(${node.id}:${kind})`;
+    }
+    return `S(${node.id}:${node.direction}:${walk(node.first)},${walk(node.second)})`;
+  }
+  return `${ws.id}|${walk(ws.layout)}`;
+}
+
+/**
+ * 拓扑不变时的极速原地更新（仅更新下拉选项与激活态 + 同步 iframe 舞台）
+ */
+function patchPaneHeadersInPlace(ws) {
+  const panes = maximizedPaneId
+    ? [findPane(ws.layout, maximizedPaneId)].filter(Boolean)
+    : collectPanes(ws.layout);
+
+  for (const pane of panes) {
+    const paneEl = layoutRootEl.querySelector(`.pane-box[data-pane-id="${pane.id}"]`);
+    if (!paneEl) continue;
+    paneEl.classList.toggle('active', ws.activePaneId === pane.id);
+    const sel = paneEl.querySelector('.pane-page-select');
+    if (sel) {
+      const optionsSig = ws.pages.map((p) => `${p.id}:${p.parentPageId ? '1' : '0'}:${cleanPageTitle(p.title, getHostname(p.url))}`).join('|');
+      if (sel.dataset.optionsSig !== optionsSig || sel.value !== (pane.pageId || '')) {
+        sel.dataset.optionsSig = optionsSig;
+        sel.innerHTML = '';
+        const emptyOpt = document.createElement('option');
+        emptyOpt.value = '';
+        emptyOpt.textContent = ws.pages.length ? '选择页面...' : '空窗格';
+        sel.appendChild(emptyOpt);
+        for (const p of ws.pages) {
+          const opt = document.createElement('option');
+          opt.value = p.id;
+          const label = cleanPageTitle(p.title, getHostname(p.url));
+          opt.textContent = p.parentPageId ? `↳ ${label}` : label;
+          if (pane.pageId === p.id) opt.selected = true;
+          sel.appendChild(opt);
+        }
+      }
+    }
+  }
+}
+
 function renderLayout() {
+  if (isStartPageVisible) {
+    iframeManager.hideAllForStartPage();
+    startPage?.render();
+    return;
+  }
+
   const ws = store.getActiveWorkspace();
-  layoutRootEl.innerHTML = '';
   if (!ws) return;
+
+  const sig = computeLayoutSignature(ws);
+  if (sig && sig === lastLayoutSignature) {
+    patchPaneHeadersInPlace(ws);
+    iframeManager.syncStage(store.getState(), ws, maximizedPaneId);
+    return;
+  }
+
+  lastLayoutSignature = sig;
+  layoutRootEl.innerHTML = '';
 
   const allPanes = collectPanes(ws.layout);
   const isSingle = allPanes.length <= 1 || Boolean(maximizedPaneId);
@@ -476,9 +1266,7 @@ function renderLayout() {
 }
 
 function buildLayoutNode(ws, node) {
-  if (node.type === 'pane') {
-    return buildPaneElement(ws, node, false);
-  }
+  if (node.type === 'pane') return buildPaneElement(ws, node, false);
 
   const container = document.createElement('div');
   container.className = `split-node ${node.direction}`;
@@ -497,7 +1285,6 @@ function buildLayoutNode(ws, node) {
   secondWrap.style.flex = `${1 - node.ratio} 1 0%`;
   secondWrap.appendChild(buildLayoutNode(ws, node.second));
 
-  // 高性能 rAF 合并拖拽分割线
   divider.addEventListener('mousedown', (e) => {
     e.preventDefault();
     divider.classList.add('dragging');
@@ -557,10 +1344,8 @@ function buildPaneElement(ws, pane, isMaximized) {
     }
   });
 
-  // 挂载 VS Code 级五区拖拽分屏热区
   attachPaneDropZone(paneEl, pane.id, handlePaneDrop);
 
-  // 多窗格超薄 26px 控制条（单窗格由 CSS 自动隐藏，占 0px）
   const header = document.createElement('div');
   header.className = 'pane-header';
 
@@ -577,7 +1362,8 @@ function buildPaneElement(ws, pane, isMaximized) {
   for (const p of ws.pages) {
     const opt = document.createElement('option');
     opt.value = p.id;
-    opt.textContent = p.title;
+    const label = cleanPageTitle(p.title, getHostname(p.url));
+    opt.textContent = p.parentPageId ? `↳ ${label}` : label;
     if (page && p.id === page.id) opt.selected = true;
     select.appendChild(opt);
   }
@@ -596,7 +1382,7 @@ function buildPaneElement(ws, pane, isMaximized) {
   if (page?.refreshSec) {
     const badge = document.createElement('span');
     badge.className = 'pane-refresh-badge';
-    badge.textContent = `⏱ ${formatRefreshLabel(page.refreshSec)}`;
+    badge.innerHTML = `${icon('clock', 10)}<span>${formatRefreshLabel(page.refreshSec)}</span>`;
     titleWrap.appendChild(badge);
   }
 
@@ -604,16 +1390,16 @@ function buildPaneElement(ws, pane, isMaximized) {
   controls.className = 'pane-controls';
 
   if (page) {
-    controls.appendChild(makePaneBtn('↻', '刷新当前页面', () => {
+    controls.appendChild(makePaneIconBtn('refresh-cw', '刷新此页面', () => {
       iframeManager.wakePage(page.id);
       iframeManager.reloadPage(page.id);
     }));
-    controls.appendChild(makePaneBtn('↗', '在独立浏览器标签页打开', () => {
-      chrome.tabs.create({ url: page.url, active: true });
+    controls.appendChild(makePaneIconBtn('external-link', '在普通浏览器标签页打开', () => {
+      chrome.runtime.sendMessage({ type: 'OPEN_EXTERNAL_BYPASS', url: page.url });
     }));
   }
 
-  controls.appendChild(makePaneBtn('◫', '向右分裂', () => {
+  controls.appendChild(makePaneIconBtn('columns-2', '向右分裂', () => {
     maximizedPaneId = null;
     store.update((draft) => {
       const dws = draft.workspaces.find((w) => w.id === ws.id);
@@ -624,7 +1410,7 @@ function buildPaneElement(ws, pane, isMaximized) {
     });
   }));
 
-  controls.appendChild(makePaneBtn('⬓', '向下分裂', () => {
+  controls.appendChild(makePaneIconBtn('rows-2', '向下分裂', () => {
     maximizedPaneId = null;
     store.update((draft) => {
       const dws = draft.workspaces.find((w) => w.id === ws.id);
@@ -636,14 +1422,15 @@ function buildPaneElement(ws, pane, isMaximized) {
   }));
 
   if (totalPanes > 1 || isMaximized) {
-    controls.appendChild(makePaneBtn(isMaximized ? '❐' : '⛶', isMaximized ? '还原分屏' : '临时最大化此窗格', () => {
+    controls.appendChild(makePaneIconBtn(isMaximized ? 'minimize-2' : 'maximize-2', isMaximized ? '还原分屏' : '临时最大化', () => {
       maximizedPaneId = isMaximized ? null : pane.id;
+      lastLayoutSignature = '';
       renderLayout();
     }));
   }
 
   if (totalPanes > 1 || page) {
-    controls.appendChild(makePaneBtn('✕', totalPanes > 1 ? '关闭此窗格' : '清空窗格', () => {
+    controls.appendChild(makePaneIconBtn('x', totalPanes > 1 ? '关闭此窗格' : '清空窗格', () => {
       maximizedPaneId = null;
       store.update((draft) => {
         const dws = draft.workspaces.find((w) => w.id === ws.id);
@@ -665,14 +1452,19 @@ function buildPaneElement(ws, pane, isMaximized) {
   if (!page) {
     viewport.innerHTML = `
       <div class="empty-pane">
-        <div class="empty-pane-icon">◫</div>
-        <h4>把 BI 看板或飞书文档放进这里</h4>
-        <p>粘贴网址回车、将顶部标签拖到边缘自动分裂，或按 <strong>Alt+K</strong> 直接搜索并吸入浏览器打开中的标签页。</p>
-        <form class="empty-pane-form">
-          <input type="text" placeholder="输入或粘贴网址，例如 https://..." autocomplete="off" />
-          <button type="submit" class="btn-primary">打开</button>
-        </form>
-        <button type="button" class="btn-secondary js-absorb-here">⬇ 跨窗口批量吸入浏览器标签页</button>
+        <div class="empty-pane-card">
+          <div class="empty-pane-mark">${icon('layout-dashboard', 20)}</div>
+          <h4>将 BI 看板或云文档加入当前工作台</h4>
+          <p>支持直接输入网址或关键词搜索（如搜书签、历史或网页）；看板内点开的数据源会自动拆为子页、重复自动去重。</p>
+          <form class="empty-pane-form">
+            <input type="text" placeholder="输入网址或搜索关键词回车..." autocomplete="off" />
+            <button type="submit" class="btn-solid">前往</button>
+          </form>
+          <div class="empty-quick-row">
+            <button type="button" class="btn-outline btn-sm js-absorb-here">${icon('inbox', 13)} 吸入浏览器标签</button>
+            <button type="button" class="btn-outline btn-sm js-open-archive-here">${icon('archive', 13)} 专题与历史档案</button>
+          </div>
+        </div>
       </div>
     `;
     const form = viewport.querySelector('.empty-pane-form');
@@ -688,17 +1480,21 @@ function buildPaneElement(ws, pane, isMaximized) {
       }, { reason: 'focus-only' });
       openAbsorbModal();
     });
+    viewport.querySelector('.js-open-archive-here').addEventListener('click', () => openArchiveModal('snapshots'));
   } else if (isSleeping) {
     viewport.innerHTML = `
       <div class="empty-pane">
-        <div class="empty-pane-icon">💤</div>
-        <h4>${escapeHtml(page.title)} 已休眠省内存</h4>
-        <p>休眠状态零内存占用，点击下方按钮立即唤醒并恢复加载。</p>
-        <button type="button" class="btn-primary js-wake-btn">⚡ 立即唤醒页面</button>
+        <div class="empty-pane-card">
+          <div class="empty-pane-mark">${icon('power', 20)}</div>
+          <h4>${escapeHtml(cleanPageTitle(page.title))} 已休眠</h4>
+          <p>已强制卸载渲染进程释放内存，点击下方按钮立即恢复。</p>
+          <button type="button" class="btn-accent js-wake-btn">${icon('zap', 14)} 立即唤醒页面</button>
+        </div>
       </div>
     `;
     viewport.querySelector('.js-wake-btn').addEventListener('click', () => {
       iframeManager.wakePage(page.id);
+      lastLayoutSignature = '';
       renderAll();
     });
   }
@@ -707,11 +1503,12 @@ function buildPaneElement(ws, pane, isMaximized) {
   return paneEl;
 }
 
-function makePaneBtn(text, title, onClick, extraClass = '') {
+function makePaneIconBtn(iconName, title, onClick, extraClass = '') {
   const btn = document.createElement('button');
+  btn.type = 'button';
   btn.className = `pane-btn ${extraClass}`;
-  btn.textContent = text;
   btn.title = title;
+  btn.innerHTML = icon(iconName, 13);
   btn.addEventListener('click', (e) => {
     e.stopPropagation();
     onClick();
@@ -719,16 +1516,29 @@ function makePaneBtn(text, title, onClick, extraClass = '') {
   return btn;
 }
 
-function deletePage(pageId) {
+function deletePage(pageId, fallbackPageId = null) {
   const ws = store.getActiveWorkspace();
   if (!ws) return;
-  iframeManager.sleepPage(pageId);
-  iframeManager.wakePage(pageId); // 仅移除 sleepingIds 记录
+  iframeManager.disposePage(pageId);
   store.update((draft) => {
     const dws = draft.workspaces.find((w) => w.id === ws.id);
     if (!dws) return;
-    dws.pages = dws.pages.filter((p) => p.id !== pageId);
+    const targetPage = dws.pages.find((p) => p.id === pageId);
+    const parentOfDeleted = targetPage?.parentPageId || null;
+    const panesUsingDeleted = collectPanes(dws.layout).filter((p) => p.pageId === pageId);
+
+    // 若删除的是中间层（如 L2），其下挂的 L3 平滑上挂到原父节点（如 L1），保持血缘不散落
+    dws.pages = dws.pages
+      .filter((p) => p.id !== pageId)
+      .map((p) => (p.parentPageId === pageId ? { ...p, parentPageId: parentOfDeleted } : p));
     dws.layout = clearPageFromLayout(dws.layout, pageId);
+
+    const resolvedFallback = fallbackPageId || parentOfDeleted;
+    if (resolvedFallback && dws.pages.some((p) => p.id === resolvedFallback) && panesUsingDeleted.length > 0) {
+      iframeManager.wakePage(resolvedFallback);
+      dws.layout = assignPageToPane(dws.layout, panesUsingDeleted[0].id, resolvedFallback);
+      dws.activePaneId = panesUsingDeleted[0].id;
+    }
   });
 }
 
@@ -737,15 +1547,112 @@ function deleteWorkspace(wsId) {
   if (state.workspaces.length <= 1) return;
   const target = state.workspaces.find((w) => w.id === wsId);
   if (!target) return;
-  if (!confirm(`确定删除容器「${target.name}」及其内部 ${target.pages.length} 个页面吗？`)) return;
+  if (!confirm(`确定删除空间「${target.name}」及其 ${target.pages.length} 个页面吗？`)) return;
 
+  for (const p of target.pages) iframeManager.disposePage(p.id);
   maximizedPaneId = null;
+  lastLayoutSignature = '';
   store.update((draft) => {
     draft.workspaces = draft.workspaces.filter((w) => w.id !== wsId);
     if (draft.activeWorkspaceId === wsId) {
       draft.activeWorkspaceId = draft.workspaces[0].id;
     }
   });
+}
+
+function cleanTemporaryPages(scopeWorkspaceId = null) {
+  const { state: nextState, archivedCount } = archiveTempPages(store.getState(), {
+    workspaceId: scopeWorkspaceId,
+    maxAgeMs: 0,
+    excludePageIds: new Set()
+  });
+
+  if (archivedCount === 0) {
+    showToast('当前没有可清理的临时衍生页');
+    return;
+  }
+
+  const oldIds = new Set();
+  for (const ws of store.getState().workspaces) for (const p of ws.pages) oldIds.add(p.id);
+  const newIds = new Set();
+  for (const ws of nextState.workspaces) for (const p of ws.pages) newIds.add(p.id);
+  for (const id of oldIds) if (!newIds.has(id)) iframeManager.disposePage(id);
+
+  lastLayoutSignature = '';
+  store.replaceState(nextState);
+  showToast(`已归档清理 ${archivedCount} 个临时衍生页`);
+}
+
+function runAutoArchiveExpiredTempPages() {
+  const state = store.getState();
+  const hours = Number(state?.autoArchiveTempHours) || 0;
+  if (hours <= 0) return;
+
+  const { state: nextState, archivedCount } = archiveTempPages(state, {
+    maxAgeMs: hours * 3600 * 1000,
+    excludePageIds: iframeManager.getVisiblePageIds()
+  });
+
+  if (archivedCount > 0) {
+    lastLayoutSignature = '';
+    store.replaceState(nextState);
+    showToast(`已自动归档 ${archivedCount} 个超期临时衍生页`);
+  }
+}
+
+/**
+ * 统一执行「自动拆分子页并无损恢复原页面」流程：
+ * - 保留真实直接父级（支持 L1 主看板 -> L2 数据源 -> L3 上游数据集 / ETL 多层钻取）
+ * - 原页面优先 history.back 无刷新回退，绝不伪造 liveUrl；若 450ms 内未真正回到原资源身份，立刻自动 reloadPage 复位！
+ */
+function autoSplitFromSourcePage(sourcePage, sourceWs, targetUrl, preferredTitle, useHistoryBack = true) {
+  const state = store.getState();
+  const directParentId = sourcePage.id;
+  const cleanTitle = cleanPageTitle(preferredTitle, getHostname(targetUrl));
+  const sourceIdentity = extractResourceIdentity(sourcePage.url);
+
+  // 清除交互凭证并设置冷却期，防止恢复原页面时的回退/重载再次触发拆分
+  iframeManager.clearInteraction(sourcePage.id);
+  iframeManager.markSplitCooldown(sourcePage.id, 3200);
+
+  // 1. 恢复原页面（先尝试无刷新 history.back，450ms 后真实校验 liveUrl，未回到原页面立即强制重载复位！）
+  if (useHistoryBack) {
+    iframeManager.sendFrameCommand(sourcePage.id, { type: 'HISTORY_BACK' });
+    setTimeout(() => {
+      const checkLive = iframeManager.getLiveNav(sourcePage.id);
+      if (!checkLive?.url || extractResourceIdentity(checkLive.url) !== sourceIdentity) {
+        iframeManager.markSplitCooldown(sourcePage.id, 2600);
+        iframeManager.reloadPage(sourcePage.id);
+      }
+    }, 450);
+  } else {
+    iframeManager.reloadPage(sourcePage.id);
+  }
+
+  // 2. 自动把新资源收编为当前页的直接子页（支持 L1 -> L2 -> L3 多层血缘 + 自动去重）
+  const res = absorbPagesIntoState(state, [
+    {
+      title: cleanTitle,
+      url: targetUrl,
+      favIconUrl: sourcePage.favIconUrl || ''
+    }
+  ], {
+    workspaceId: sourceWs.id,
+    parentPageId: directParentId,
+    isTemp: true,
+    autoSplit: state.childOpenMode === 'split'
+  });
+
+  if (res.firstPageId) iframeManager.wakePage(res.firstPageId);
+  if (isStartPageVisible) {
+    isStartPageVisible = false;
+    startPage?.hide();
+    lastLayoutSignature = '';
+  }
+  store.replaceState(res.state);
+  showToast(res.deduplicated
+    ? `已自动去重并切到「${cleanTitle.slice(0, 18)}」`
+    : `已拆分子页「${cleanTitle.slice(0, 18)}」，原页面已保留`);
 }
 
 function openContextMenu(x, y, items) {
@@ -761,7 +1668,7 @@ function openContextMenu(x, y, items) {
     }
     const btn = document.createElement('button');
     btn.className = `menu-item ${item.danger ? 'danger' : ''}`;
-    btn.textContent = item.label;
+    btn.innerHTML = `${item.iconName ? icon(item.iconName, 14) : ''}<span>${escapeHtml(item.label)}</span>`;
     btn.addEventListener('click', () => {
       closeFloatingMenus();
       item.onClick();
@@ -773,15 +1680,13 @@ function openContextMenu(x, y, items) {
   appEl.classList.add('bar-pinned-open');
 
   const menuRect = ctxMenuEl.getBoundingClientRect();
-  const left = Math.min(x, window.innerWidth - menuRect.width - 8);
-  const top = Math.min(y, window.innerHeight - menuRect.height - 8);
-  ctxMenuEl.style.left = `${Math.max(8, left)}px`;
-  ctxMenuEl.style.top = `${Math.max(8, top)}px`;
+  ctxMenuEl.style.left = `${Math.max(8, Math.min(x, window.innerWidth - menuRect.width - 8))}px`;
+  ctxMenuEl.style.top = `${Math.max(8, Math.min(y, window.innerHeight - menuRect.height - 8))}px`;
 }
 
 function openWorkspaceModal(ws = null) {
   editingWorkspaceId = ws ? ws.id : null;
-  $('ws-modal-title').textContent = ws ? '编辑容器空间' : '新建容器空间';
+  $('ws-modal-title').textContent = ws ? '编辑工作空间' : '新建工作空间';
   $('ws-name-input').value = ws ? ws.name : '';
 
   const picker = $('ws-icon-picker');
@@ -790,14 +1695,171 @@ function openWorkspaceModal(ws = null) {
   for (const ic of WORKSPACE_ICONS) {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = `emoji-opt ${ic === activeIcon ? 'active' : ''}`;
+    btn.className = `vec-opt ${ic === activeIcon ? 'active' : ''}`;
     btn.dataset.icon = ic;
-    btn.textContent = ic;
+    btn.innerHTML = icon(ic, 17);
     picker.appendChild(btn);
   }
 
   $('workspace-modal').classList.remove('hidden');
-  setTimeout(() => $('ws-name-input').focus(), 25);
+  setTimeout(() => $('ws-name-input').focus(), 20);
+}
+
+function openArchiveModal(tab = 'snapshots') {
+  closeFloatingMenus();
+  activeArchiveTab = tab;
+  const ws = store.getActiveWorkspace();
+  $('snapshot-name-input').value = ws ? `${ws.name} ${new Date().toISOString().slice(5, 10)}` : '';
+  renderArchiveModalContent();
+  $('archive-modal').classList.remove('hidden');
+}
+
+function renderArchiveModalContent() {
+  const state = store.getState();
+  const snapshots = state.savedSnapshots || [];
+  const archived = state.archivedPages || [];
+
+  $('snap-count').textContent = String(snapshots.length);
+  $('hist-count').textContent = String(archived.length);
+
+  document.querySelectorAll('#archive-tabs .seg-tab').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tab === activeArchiveTab);
+  });
+
+  const box = $('archive-content');
+  box.innerHTML = '';
+
+  if (activeArchiveTab === 'snapshots') {
+    if (snapshots.length === 0) {
+      box.innerHTML = '<div class="archive-empty">暂无封存专题。做完一个分析项目后，点击上方「封存当前空间」即可 0 内存归档。</div>';
+      return;
+    }
+    for (const snap of snapshots) {
+      const row = document.createElement('div');
+      row.className = 'archive-row';
+      row.innerHTML = `
+        <div class="archive-row-icon">${icon(snap.icon || 'archive', 16)}</div>
+        <div class="archive-row-main">
+          <div class="archive-row-title">${escapeHtml(snap.name)}</div>
+          <div class="archive-row-sub">${snap.pages.length} 个页面 · 封存于 ${formatShortTime(snap.createdAt)}</div>
+        </div>
+        <button type="button" class="btn-outline btn-sm js-restore-snap">${icon('archive-restore', 13)} 复活</button>
+        <button type="button" class="icon-tool-btn js-del-snap" title="删除快照">${icon('trash-2', 14)}</button>
+      `;
+      row.querySelector('.js-restore-snap').addEventListener('click', () => {
+        const res = restoreSnapshotToWorkspace(store.getState(), snap.id);
+        if (res.workspace) {
+          maximizedPaneId = null;
+          lastLayoutSignature = '';
+          store.replaceState(res.state);
+          $('archive-modal').classList.add('hidden');
+          showToast(`已复活专题「${snap.name}」（共 ${snap.pages.length} 页）`);
+        }
+      });
+      row.querySelector('.js-del-snap').addEventListener('click', () => {
+        store.update((draft) => {
+          draft.savedSnapshots = draft.savedSnapshots.filter((s) => s.id !== snap.id);
+        }, { reason: 'tabs-only' });
+        renderArchiveModalContent();
+      });
+      box.appendChild(row);
+    }
+  } else {
+    if (archived.length === 0) {
+      box.innerHTML = '<div class="archive-empty">暂无历史归档记录。</div>';
+      return;
+    }
+    for (const item of archived) {
+      const row = document.createElement('div');
+      row.className = 'archive-row';
+      row.innerHTML = `
+        <div class="archive-row-icon">${icon('clock', 15)}</div>
+        <div class="archive-row-main">
+          <div class="archive-row-title">${escapeHtml(item.title)}</div>
+          <div class="archive-row-sub">${escapeHtml(getHostname(item.url))} · ${escapeHtml(item.workspaceName || '历史')} · ${formatShortTime(item.archivedAt)}</div>
+        </div>
+        <button type="button" class="btn-outline btn-sm js-revive-arc">打开</button>
+        <button type="button" class="icon-tool-btn js-del-arc" title="删除">${icon('x', 14)}</button>
+      `;
+      row.querySelector('.js-revive-arc').addEventListener('click', () => {
+        $('archive-modal').classList.add('hidden');
+        addPageToActiveWorkspace(item.url, item.title, null, 'center', item.favIconUrl);
+      });
+      row.querySelector('.js-del-arc').addEventListener('click', () => {
+        store.update((draft) => {
+          draft.archivedPages = draft.archivedPages.filter((a) => a.id !== item.id);
+        }, { reason: 'tabs-only' });
+        renderArchiveModalContent();
+      });
+      box.appendChild(row);
+    }
+  }
+}
+
+function renderToolbarCustomizer() {
+  const grid = $('toolbar-custom-grid');
+  if (!grid) return;
+  const state = store.getState();
+  const activeSet = new Set(state.toolbarActions || DEFAULT_TOOLBAR_ACTIONS);
+
+  grid.innerHTML = '';
+  for (const def of TOOLBAR_ACTION_DEFS) {
+    const checked = activeSet.has(def.id);
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = `toolbar-chip ${checked ? 'checked' : ''}`;
+    chip.title = def.desc;
+    chip.innerHTML = `
+      ${icon(def.icon, 14)}
+      <span class="toolbar-chip-label">${escapeHtml(def.label)}</span>
+      <span class="toolbar-chip-check">${checked ? icon('check', 12) : ''}</span>
+    `;
+    chip.addEventListener('click', () => {
+      store.update((draft) => {
+        const current = Array.isArray(draft.toolbarActions) ? [...draft.toolbarActions] : [...DEFAULT_TOOLBAR_ACTIONS];
+        const idx = current.indexOf(def.id);
+        if (idx >= 0) {
+          current.splice(idx, 1);
+        } else {
+          // 保持定义顺序，排版始终整齐一致
+          const nextSet = new Set([...current, def.id]);
+          draft.toolbarActions = TOOLBAR_ACTION_DEFS.map((d) => d.id).filter((id) => nextSet.has(id));
+          return;
+        }
+        draft.toolbarActions = current;
+      }, { reason: 'tabs-only' });
+      renderToolbarCustomizer();
+    });
+    grid.appendChild(chip);
+  }
+}
+
+async function openSettingsModal(focusSection = '') {
+  closeFloatingMenus();
+  const state = store.getState();
+  refreshSettingsMetrics();
+  renderToolbarCustomizer();
+
+  $('set-start-page').checked = state.startPageEnabled !== false;
+  $('set-start-wallpaper').value = state.startPageWallpaper || 'alpine-mist';
+  $('set-start-prewarm').checked = Boolean(state.startPagePrewarm);
+  $('set-intercept').checked = Boolean(state.interceptChildLinks);
+  $('set-auto-split-spa').checked = Boolean(state.autoSplitSpaNav);
+  $('set-child-mode').value = state.childOpenMode || 'switch';
+  $('set-temp-hours').value = String(state.autoArchiveTempHours ?? 24);
+  $('set-catch-domains').value = (state.autoCatchDomains || []).join(', ');
+  $('set-alive-limit').value = String(state.maxAlivePages ?? 4);
+  $('set-idle-sleep').value = String(state.idleSleepMinutes ?? 10);
+  $('set-search-engine').value = state.searchEngine || 'bing';
+  $('set-auto-launch').checked = Boolean(state.autoLaunchOnStartup);
+
+  const dnrRes = await chrome.runtime.sendMessage({ type: MSG.GET_UNBLOCK_STATUS }).catch(() => null);
+  $('set-unblock-rules').checked = dnrRes?.ok ? dnrRes.enabled : true;
+
+  $('settings-modal').classList.remove('hidden');
+  if (focusSection === 'toolbar') {
+    $('setting-group-toolbar')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
 }
 
 async function openAbsorbModal() {
@@ -810,7 +1872,7 @@ async function openAbsorbModal() {
   $('absorb-select-all').checked = false;
   renderAbsorbList('');
   $('absorb-modal').classList.remove('hidden');
-  setTimeout(() => $('absorb-search').focus(), 25);
+  setTimeout(() => $('absorb-search').focus(), 20);
 }
 
 function renderAbsorbList(keyword) {
@@ -821,7 +1883,7 @@ function renderAbsorbList(keyword) {
   );
 
   if (filtered.length === 0) {
-    listEl.innerHTML = '<div style="text-align:center;padding:24px;color:var(--text-muted)">浏览器里暂无其他可吸入的网页标签页</div>';
+    listEl.innerHTML = '<div class="archive-empty">其他浏览器窗口中暂无可吸入的网页标签页</div>';
     return;
   }
 
@@ -846,73 +1908,40 @@ async function absorbBrowserTabs(tabs, closeOrigin = true) {
   const ws = store.getActiveWorkspace();
   if (!ws) return;
 
-  let firstPageId = null;
-  store.update((draft) => {
-    const dws = draft.workspaces.find((w) => w.id === ws.id);
-    if (!dws) return;
+  if (isStartPageVisible) {
+    isStartPageVisible = false;
+    clearTimeout(prewarmTimer);
+    startPage?.hide();
+    lastLayoutSignature = '';
+  }
 
-    for (const t of tabs) {
-      const url = normalizeUrl(t.url);
-      if (!url) continue;
-      let page = dws.pages.find((p) => p.url === url);
-      if (!page) {
-        page = {
-          id: uid('pg'),
-          title: String(t.title || getHostname(url)).trim().slice(0, 80),
-          url,
-          favIconUrl: t.favIconUrl || '',
-          refreshSec: 0,
-          pinned: false,
-          createdAt: Date.now()
-        };
-        dws.pages.push(page);
-      }
-      if (!firstPageId) firstPageId = page.id;
-    }
+  const res = absorbPagesIntoState(
+    store.getState(),
+    tabs.map((t) => ({ title: t.title, url: t.url, favIconUrl: t.favIconUrl })),
+    { workspaceId: ws.id, autoSplit: false, isTemp: false, dedupAcrossWorkspaces: true }
+  );
 
-    if (firstPageId) {
-      iframeManager.wakePage(firstPageId);
-      const targetPane = dws.activePaneId || collectPanes(dws.layout)[0]?.id;
-      if (targetPane) {
-        dws.layout = assignPageToPane(dws.layout, targetPane, firstPageId);
-        dws.activePaneId = targetPane;
-      }
-    }
-  }, { immediate: true });
+  if (res.firstPageId) iframeManager.wakePage(res.firstPageId);
+  store.replaceState(res.state);
 
   if (closeOrigin) {
-    try {
-      await chrome.tabs.remove(tabs.map((t) => t.id));
-    } catch {
-      // 忽略已关闭标签
-    }
+    try { await chrome.tabs.remove(tabs.map((t) => t.id)); } catch { /* ignore */ }
   }
-  showToast(`已吸入 ${tabs.length} 个页面到「${ws.name}」`);
-}
-
-async function syncUnblockStatusUI() {
-  const res = await chrome.runtime.sendMessage({ type: MSG.GET_UNBLOCK_STATUS }).catch(() => null);
-  const enabled = res?.ok ? res.enabled : true;
-  $('unblock-dot').classList.toggle('active', enabled);
-  $('unblock-label').textContent = enabled ? 'iframe 嵌入解锁：已开启' : 'iframe 嵌入解锁：已关闭';
-  $('menu-unblock').dataset.enabled = enabled ? '1' : '0';
-}
-
-function openQuickAddPopover() {
-  closeFloatingMenus();
-  const rect = $('btn-quick-add').getBoundingClientRect();
-  quickAddPopoverEl.style.left = `${Math.max(12, Math.min(rect.left - 160, window.innerWidth - 402))}px`;
-  quickAddPopoverEl.classList.remove('hidden');
-  appEl.classList.add('bar-pinned-open');
-  setTimeout(() => $('quick-url-input').focus(), 20);
+  showToast(res.deduplicated ? `已收编 ${tabs.length} 页（命中重复自动去重）` : `已吸入 ${tabs.length} 个页面`);
 }
 
 function toggleAutoHideBar() {
-  store.update((draft) => {
-    draft.autoHideBar = !draft.autoHideBar;
-  });
+  store.update((draft) => { draft.autoHideBar = !draft.autoHideBar; });
   iframeManager.scheduleSyncRects();
   showToast(store.getState().autoHideBar ? '已开启顶栏自动隐藏（鼠标碰屏幕顶边滑出）' : '已固定显示顶栏');
+}
+
+function toggleFullscreen() {
+  if (!document.fullscreenElement) {
+    document.documentElement.requestFullscreen?.().catch(() => showToast('可按 F11 进入扩展屏全屏'));
+  } else {
+    document.exitFullscreen?.();
+  }
 }
 
 function renderAll(reason = 'full') {
@@ -921,7 +1950,7 @@ function renderAll(reason = 'full') {
     iframeManager.scheduleSyncRects();
     return;
   }
-  renderWorkspaces();
+  renderWorkspaceTrigger();
   renderPageStrip();
   if (reason === 'tabs-only') {
     iframeManager.syncRefreshTimers(store.getState());
@@ -931,7 +1960,6 @@ function renderAll(reason = 'full') {
 }
 
 function bindEvents() {
-  // 滚轮横向滑动页面标签条
   pageStripEl.addEventListener('wheel', (e) => {
     if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
       pageStripEl.scrollLeft += e.deltaY;
@@ -939,111 +1967,302 @@ function bindEvents() {
     }
   }, { passive: false });
 
-  // 顶栏按钮
-  $('btn-new-workspace').addEventListener('click', () => openWorkspaceModal(null));
-  $('btn-quick-add').addEventListener('click', (e) => {
+  wsDropdownBtnEl.addEventListener('click', (e) => {
     e.stopPropagation();
-    openQuickAddPopover();
+    openWorkspaceDropdown();
   });
-  $('btn-open-absorb').addEventListener('click', openAbsorbModal);
-  $('btn-open-palette').addEventListener('click', () => palette.open());
-  $('btn-split-h').addEventListener('click', () => splitActiveWithPage('right', null));
-  $('btn-split-v').addEventListener('click', () => splitActiveWithPage('bottom', null));
-  $('btn-auto-hide').addEventListener('click', toggleAutoHideBar);
 
-  // 智能窗口切换：普通标签页 -> 无地址栏纯净独立窗口（保留底部任务栏）；纯净窗口 -> 切回主浏览器
-  $('btn-window-switch').addEventListener('click', async () => {
-    if (currentWindowType === 'popup') {
-      await chrome.runtime.sendMessage({ type: MSG.FOCUS_MAIN_BROWSER });
+  $('btn-omnibox').addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (omnibox.isOpen) {
+      omnibox.close();
     } else {
-      await store.flush();
-      await chrome.runtime.sendMessage({ type: MSG.DETACH_TO_APP_WINDOW });
+      closeFloatingMenus();
+      appEl.classList.add('bar-pinned-open');
+      omnibox.open($('btn-omnibox'));
     }
   });
 
-  // 更多菜单
+  $('btn-nav-home').addEventListener('click', () => {
+    const ws = store.getActiveWorkspace();
+    const activePane = ws ? (findPane(ws.layout, ws.activePaneId) || findPane(ws.layout, null)) : null;
+    const page = activePane?.pageId ? ws.pages.find((p) => p.id === activePane.pageId) : null;
+    if (!page) return;
+    iframeManager.reloadPage(page.id);
+    refreshNavDriftUI();
+    showToast(`已返回原看板「${cleanPageTitle(page.title)}」`);
+  });
+
   $('btn-more-menu').addEventListener('click', (e) => {
     e.stopPropagation();
-    const isHidden = moreMenuEl.classList.contains('hidden');
-    closeFloatingMenus();
-    if (isHidden) {
-      updateMemoryStatsUI();
-      moreMenuEl.style.right = '8px';
-      moreMenuEl.style.top = '42px';
-      moreMenuEl.classList.remove('hidden');
-      appEl.classList.add('bar-pinned-open');
+    openMoreMenu();
+  });
+
+  // 接收来自容器内部 iframe 的源头拦截、交互凭证、SPA 跳转与整页跳转兜底消息
+  window.addEventListener('message', (e) => {
+    const data = e.data;
+    if (!data || data.__panebox !== 'PANEBOX_FRAME_BRIDGE_V2') return;
+
+    // 仅用户主动触发的新开外链 OPEN_CHILD 允许从嵌套子 iframe 向上归属父看板；
+    // 所有路由变更/加载完成/标题更新/交互事件严格限定为顶层面板 iframe，彻底杜绝内嵌挂件误拆！
+    const allowNested = data.type === 'OPEN_CHILD';
+    const src = iframeManager.findSourceByWindow(e.source, { allowNested });
+    const state = store.getState();
+
+    if (data.type === 'USER_INTERACTED' && src?.pageId) {
+      iframeManager.recordUserInteraction(src.pageId, {
+        clickedTitle: data.clickedTitle || '',
+        fromUrl: data.fromUrl || ''
+      });
+      return;
+    }
+
+    if (data.type === 'OPEN_CHILD' && data.url) {
+      if (!state.interceptChildLinks) {
+        chrome.runtime.sendMessage({ type: 'OPEN_EXTERNAL_BYPASS', url: data.url });
+        return;
+      }
+
+      const activeWs = store.getActiveWorkspace();
+      let sourceWs = activeWs;
+      let parentPageId = src?.pageId || null;
+
+      if (parentPageId) {
+        const found = store.findPageById(parentPageId);
+        if (found) sourceWs = found.workspace;
+      }
+
+      const parentObj = sourceWs?.pages.find((p) => p.id === parentPageId);
+      const cleanTitle = cleanPageTitle(data.title, getHostname(data.url));
+      const res = absorbPagesIntoState(state, [
+        {
+          title: cleanTitle,
+          url: data.url,
+          favIconUrl: parentObj?.favIconUrl || ''
+        }
+      ], {
+        workspaceId: sourceWs?.id || null,
+        parentPageId,
+        isTemp: true,
+        autoSplit: state.childOpenMode === 'split'
+      });
+
+      if (res.firstPageId) iframeManager.wakePage(res.firstPageId);
+      if (isStartPageVisible) {
+        isStartPageVisible = false;
+        startPage?.hide();
+        lastLayoutSignature = '';
+      }
+      store.replaceState(res.state);
+      showToast(res.deduplicated
+        ? `已去重切到「${cleanTitle.slice(0, 18)}」`
+        : `已拆分子页「${cleanTitle.slice(0, 18)}」，原看板保留`);
+      return;
+    }
+
+    if (data.type === 'BEFORE_UNLOAD_CLICK' && src?.pageId) {
+      iframeManager.recordUnloadClick(src.pageId, {
+        clickedTitle: data.clickedTitle || '',
+        fromUrl: data.fromUrl || ''
+      });
+      return;
+    }
+
+    if (data.type === 'NAV_REVERTED' && src?.pageId && data.url) {
+      iframeManager.updateLiveNav(src.pageId, data.url, data.title || '');
+      refreshNavDriftUI();
+      return;
+    }
+
+    if (data.type === 'NAV_CHANGED' && src?.pageId && data.url) {
+      iframeManager.updateLiveNav(src.pageId, data.url, data.title || '');
+      const found = store.findPageById(src.pageId);
+      const recentInteract = iframeManager.getRecentInteraction(src.pageId, 12000);
+      const isReplace = data.method === 'replace';
+      const hasUserTrigger = !isReplace && Boolean(data.userInitiated || recentInteract);
+
+      if (
+        found
+        && state.autoSplitSpaNav
+        && hasUserTrigger
+        && !isAuthUrl(data.url)
+        && !iframeManager.isInSplitCooldown(src.pageId)
+        && extractResourceIdentity(data.url) !== extractResourceIdentity(found.page.url)
+      ) {
+        const preferredTitle = data.clickedTitle || recentInteract?.clickedTitle || data.title;
+        autoSplitFromSourcePage(found.page, found.workspace, data.url, preferredTitle, true);
+        return;
+      }
+
+      // 无用户交互的 SPA 规范化跳转（如 replaceState 补全路径 / 中转链落地）：静默归一化并与已有重复页自动合并
+      if (found && !hasUserTrigger && !isAuthUrl(data.url)) {
+        reconcileLandedPage(src.pageId, data.url, data.title || '');
+      }
+      refreshNavDriftUI();
+      return;
+    }
+
+    if (data.type === 'NAV_READY' && src?.pageId && data.url) {
+      iframeManager.markFrameReady(src.pageId);
+      iframeManager.updateLiveNav(src.pageId, data.url, data.title || '');
+      const found = store.findPageById(src.pageId);
+
+      // 兜底处理整页 location.href 跳转（仅限真实用户交互触发）
+      const pendingUnload = iframeManager.consumeRecentUnloadClick(src.pageId);
+      const recentInteract = iframeManager.getRecentInteraction(src.pageId, 12000);
+      if (
+        found
+        && state.autoSplitSpaNav
+        && (pendingUnload || recentInteract)
+        && !isAuthUrl(data.url)
+        && !iframeManager.isInSplitCooldown(src.pageId)
+        && extractResourceIdentity(data.url) !== extractResourceIdentity(found.page.url)
+      ) {
+        const preferredTitle = pendingUnload?.clickedTitle || recentInteract?.clickedTitle || data.title;
+        autoSplitFromSourcePage(found.page, found.workspace, data.url, preferredTitle, false);
+        return;
+      }
+
+      if (found && !isAuthUrl(data.url)) {
+        reconcileLandedPage(src.pageId, data.url, data.title || '');
+      }
+      upgradeGenericTitleIfNeeded(src.pageId, data.title);
+      refreshNavDriftUI();
+      return;
+    }
+
+    if (data.type === 'TITLE_UPDATED' && src?.pageId && data.title) {
+      iframeManager.updateLiveNav(src.pageId, data.url || '', data.title);
+      upgradeGenericTitleIfNeeded(src.pageId, data.title);
     }
   });
 
-  $('menu-sleep-bg').addEventListener('click', () => {
-    closeFloatingMenus();
-    const count = iframeManager.sleepAllBackground(store.getState());
-    showToast(count > 0 ? `已休眠 ${count} 个后台页面，释放内存` : '当前没有可休眠的后台页面');
+  // 专题封存弹窗
+  $('archive-tabs').addEventListener('click', (e) => {
+    const btn = e.target.closest('.seg-tab');
+    if (!btn) return;
+    activeArchiveTab = btn.dataset.tab;
+    renderArchiveModalContent();
   });
 
-  $('menu-alive-limit').addEventListener('click', () => {
-    let nextLimit = 6;
-    store.update((draft) => {
-      const idx = ALIVE_LIMIT_PRESETS.indexOf(draft.maxAlivePages);
-      draft.maxAlivePages = ALIVE_LIMIT_PRESETS[(idx + 1) % ALIVE_LIMIT_PRESETS.length];
-      nextLimit = draft.maxAlivePages;
-    }, { reason: 'tabs-only' });
+  $('snapshot-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const ws = store.getActiveWorkspace();
+    if (!ws || ws.pages.length === 0) {
+      showToast('当前空间暂无页面可封存');
+      return;
+    }
+    const name = $('snapshot-name-input').value.trim() || ws.name;
+    for (const p of ws.pages) iframeManager.disposePage(p.id);
+    const { state: nextState, snapshot } = archiveWorkspaceAsSnapshot(store.getState(), ws.id, name, true);
+    if (snapshot) {
+      maximizedPaneId = null;
+      lastLayoutSignature = '';
+      store.replaceState(nextState);
+      renderArchiveModalContent();
+      showToast(`已封存专题「${snapshot.name}」并释放全部内存`);
+    }
+  });
+
+  // 设置中心
+  $('btn-reset-toolbar').addEventListener('click', () => {
+    store.update((d) => { d.toolbarActions = [...DEFAULT_TOOLBAR_ACTIONS]; }, { reason: 'tabs-only' });
+    renderToolbarCustomizer();
+    showToast('已恢复默认顶栏快捷按钮');
+  });
+
+  $('set-start-page').addEventListener('change', (e) => {
+    store.update((d) => { d.startPageEnabled = e.target.checked; }, { reason: 'tabs-only' });
+  });
+
+  $('set-start-wallpaper').addEventListener('change', (e) => {
+    store.update((d) => { d.startPageWallpaper = e.target.value; }, { reason: 'tabs-only' });
+    startPage?.render();
+  });
+
+  $('set-start-prewarm').addEventListener('change', (e) => {
+    store.update((d) => { d.startPagePrewarm = e.target.checked; }, { reason: 'tabs-only' });
+    if (e.target.checked && isStartPageVisible) scheduleStartPagePrewarm();
+  });
+
+  $('btn-sleep-bg-now').addEventListener('click', () => {
+    const cnt = iframeManager.sleepAllBackground(store.getState());
+    refreshSettingsMetrics();
+    showToast(cnt > 0 ? `已休眠 ${cnt} 个后台页面` : '暂无可休眠的后台页面');
+  });
+
+  $('btn-clean-temp-now').addEventListener('click', () => {
+    cleanTemporaryPages(null);
+    refreshSettingsMetrics();
+  });
+
+  $('set-intercept').addEventListener('change', (e) => {
+    store.update((d) => { d.interceptChildLinks = e.target.checked; }, { reason: 'tabs-only' });
+  });
+  $('set-auto-split-spa').addEventListener('change', (e) => {
+    store.update((d) => { d.autoSplitSpaNav = e.target.checked; }, { reason: 'tabs-only' });
+    iframeManager.broadcastConfig(e.target.checked);
+  });
+  $('set-child-mode').addEventListener('change', (e) => {
+    store.update((d) => { d.childOpenMode = e.target.value; }, { reason: 'tabs-only' });
+  });
+  $('set-temp-hours').addEventListener('change', (e) => {
+    store.update((d) => { d.autoArchiveTempHours = Number(e.target.value) || 0; }, { reason: 'tabs-only' });
+  });
+  $('btn-save-domains').addEventListener('click', () => {
+    const domains = $('set-catch-domains').value
+      .split(/[,，\s]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    store.update((d) => { d.autoCatchDomains = Array.from(new Set(domains)); }, { reason: 'tabs-only', immediate: true });
+    showToast(domains.length > 0 ? `已保存 ${domains.length} 条自动传送域名` : '已清空自动传送域名');
+  });
+  $('set-alive-limit').addEventListener('change', (e) => {
+    const val = Number(e.target.value) || 0;
+    store.update((d) => { d.maxAlivePages = val; }, { reason: 'tabs-only' });
     iframeManager.syncStage(store.getState(), store.getActiveWorkspace(), maximizedPaneId);
-    updateMemoryStatsUI();
-    showToast(nextLimit > 0 ? `自动休眠上限已设为最多同时保活 ${nextLimit} 页` : '已设为不限制后台保活数量');
+    refreshSettingsMetrics();
   });
-
-  $('menu-theme').addEventListener('click', () => {
-    closeFloatingMenus();
-    store.update((draft) => {
-      draft.theme = draft.theme === 'dark' ? 'light' : 'dark';
-    }, { reason: 'tabs-only' });
+  $('set-idle-sleep').addEventListener('change', (e) => {
+    store.update((d) => { d.idleSleepMinutes = Number(e.target.value) || 0; }, { reason: 'tabs-only' });
   });
-
-  $('menu-unblock').addEventListener('click', async () => {
-    const current = $('menu-unblock').dataset.enabled === '1';
-    await chrome.runtime.sendMessage({ type: MSG.TOGGLE_UNBLOCK_RULES, enabled: !current });
-    await syncUnblockStatusUI();
-    closeFloatingMenus();
-    showToast(!current ? '已开启 iframe 嵌入解锁规则' : '已关闭 iframe 嵌入解锁规则');
+  $('set-search-engine').addEventListener('change', (e) => {
+    store.update((d) => { d.searchEngine = e.target.value; }, { reason: 'tabs-only' });
   });
-
-  $('menu-fullscreen').addEventListener('click', () => {
-    closeFloatingMenus();
-    if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen?.().catch(() => showToast('可按 F11 进入全屏'));
-    } else {
-      document.exitFullscreen?.();
-    }
+  $('set-auto-launch').addEventListener('change', (e) => {
+    store.update((d) => { d.autoLaunchOnStartup = e.target.checked; }, { reason: 'tabs-only' });
+    chrome.runtime.sendMessage({ type: MSG.SAVE_WINDOW_BOUNDS }).catch(() => {});
   });
-
-  $('menu-export').addEventListener('click', () => {
-    closeFloatingMenus();
+  $('set-unblock-rules').addEventListener('change', async (e) => {
+    await chrome.runtime.sendMessage({ type: MSG.TOGGLE_UNBLOCK_RULES, enabled: e.target.checked });
+    showToast(e.target.checked ? '已开启 iframe 嵌入解锁规则' : '已关闭 iframe 嵌入解锁规则');
+  });
+  $('btn-toggle-theme').addEventListener('click', () => {
+    store.update((d) => { d.theme = d.theme === 'dark' ? 'light' : 'dark'; }, { reason: 'tabs-only' });
+  });
+  $('btn-export-json').addEventListener('click', () => {
     const blob = new Blob([JSON.stringify(store.getState(), null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `panebox-workspaces-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `panebox-v2-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    showToast('容器布局配置已导出');
+    showToast('配置已导出');
   });
-
-  $('menu-import').addEventListener('click', () => {
-    closeFloatingMenus();
-    $('import-file-input').click();
-  });
-
+  $('btn-import-json').addEventListener('click', () => $('import-file-input').click());
   $('import-file-input').addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
       const parsed = JSON.parse(await file.text());
       if (!Array.isArray(parsed.workspaces) || parsed.workspaces.length === 0) {
-        throw new Error('无效的容器配置文件');
+        throw new Error('无效的配置文件');
       }
       maximizedPaneId = null;
+      lastLayoutSignature = '';
       store.replaceState(parsed);
+      $('settings-modal').classList.add('hidden');
       showToast('配置导入并清洗成功');
     } catch (err) {
       showToast(`导入失败：${err.message}`);
@@ -1052,26 +2271,11 @@ function bindEvents() {
     }
   });
 
-  $('menu-help').addEventListener('click', () => {
-    closeFloatingMenus();
-    $('help-modal').classList.remove('hidden');
-  });
-
-  // 快速添加网址表单
-  $('quick-add-form').addEventListener('submit', (e) => {
-    e.preventDefault();
-    const input = $('quick-url-input');
-    if (addPageToActiveWorkspace(input.value)) {
-      input.value = '';
-      closeFloatingMenus();
-    }
-  });
-
-  // 容器弹窗
+  // 空间表单
   $('ws-icon-picker').addEventListener('click', (e) => {
-    const btn = e.target.closest('.emoji-opt');
+    const btn = e.target.closest('.vec-opt');
     if (!btn) return;
-    document.querySelectorAll('#ws-icon-picker .emoji-opt').forEach((b) => b.classList.remove('active'));
+    document.querySelectorAll('#ws-icon-picker .vec-opt').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
   });
 
@@ -1079,32 +2283,30 @@ function bindEvents() {
     e.preventDefault();
     const name = $('ws-name-input').value.trim();
     if (!name) return;
-    const icon = document.querySelector('#ws-icon-picker .emoji-opt.active')?.dataset.icon || '📊';
+    const ic = document.querySelector('#ws-icon-picker .vec-opt.active')?.dataset.icon || 'layout-dashboard';
 
     store.update((draft) => {
       if (editingWorkspaceId) {
         const target = draft.workspaces.find((w) => w.id === editingWorkspaceId);
         if (target) {
           target.name = name.slice(0, 24);
-          target.icon = icon;
+          target.icon = ic;
         }
       } else {
-        const newWs = createWorkspace(name, icon);
+        const newWs = createWorkspace(name, ic);
         draft.workspaces.push(newWs);
         draft.activeWorkspaceId = newWs.id;
         maximizedPaneId = null;
+        lastLayoutSignature = '';
       }
     });
-
     $('workspace-modal').classList.add('hidden');
   });
 
   // 吸入弹窗
   $('absorb-search').addEventListener('input', (e) => renderAbsorbList(e.target.value));
   $('absorb-select-all').addEventListener('change', (e) => {
-    document.querySelectorAll('.js-absorb-check').forEach((chk) => {
-      chk.checked = e.target.checked;
-    });
+    document.querySelectorAll('.js-absorb-check').forEach((chk) => { chk.checked = e.target.checked; });
   });
   $('btn-confirm-absorb').addEventListener('click', async () => {
     const checks = Array.from(document.querySelectorAll('.js-absorb-check:checked'));
@@ -1113,14 +2315,20 @@ function bindEvents() {
       return;
     }
     const selectedIds = new Set(checks.map((c) => Number(c.value)));
-    const picked = cachedBrowserTabs.filter((t) => selectedIds.has(t.id));
-    await absorbBrowserTabs(picked, $('absorb-close-origin').checked);
+    await absorbBrowserTabs(cachedBrowserTabs.filter((t) => selectedIds.has(t.id)), $('absorb-close-origin').checked);
     $('absorb-modal').classList.add('hidden');
   });
 
   // 点击空白关闭浮层
   document.addEventListener('click', (e) => {
-    if (!e.target.closest('.context-menu') && !e.target.closest('.popover') && !e.target.closest('#btn-more-menu') && !e.target.closest('#btn-quick-add')) {
+    if (!e.target.closest('.context-menu')
+      && !e.target.closest('.dropdown-panel')
+      && !e.target.closest('.omnibox-popover')
+      && !e.target.closest('.children-popover')
+      && !e.target.closest('#btn-omnibox')
+      && !e.target.closest('#btn-ws-dropdown')
+      && !e.target.closest('#btn-more-menu')
+      && !e.target.closest('.child-count-btn')) {
       closeFloatingMenus();
     }
   });
@@ -1132,17 +2340,22 @@ function bindEvents() {
     });
   });
 
-  // 全局键盘快捷键
+  // 快捷键（Ctrl+L 万能搜索，Alt+K 命令面板，Alt+0 切换起始首页）
   window.addEventListener('keydown', (e) => {
     if (e.altKey && e.code === 'KeyK') {
       e.preventDefault();
       palette.isOpen ? palette.close() : palette.open();
+    } else if (e.altKey && e.code === 'Digit0') {
+      e.preventDefault();
+      isStartPageVisible ? leaveStartPage() : enterStartPage();
+    } else if ((e.altKey && e.code === 'KeyN') || ((e.ctrlKey || e.metaKey) && e.code === 'KeyL')) {
+      e.preventDefault();
+      closeFloatingMenus();
+      appEl.classList.add('bar-pinned-open');
+      omnibox.open($('btn-omnibox'));
     } else if (e.altKey && e.code === 'KeyH') {
       e.preventDefault();
       toggleAutoHideBar();
-    } else if (e.altKey && e.code === 'KeyN') {
-      e.preventDefault();
-      openQuickAddPopover();
     } else if (e.key === 'Escape') {
       closeFloatingMenus();
       if (palette.isOpen) palette.close();
@@ -1150,13 +2363,156 @@ function bindEvents() {
     }
   });
 
-  document.addEventListener('fullscreenchange', () => setTimeout(() => iframeManager.scheduleSyncRects(), 80));
+  document.addEventListener('fullscreenchange', () => {
+    renderShellFlags();
+    setTimeout(() => iframeManager.scheduleSyncRects(), 80);
+  });
+
+  window.addEventListener('beforeunload', () => {
+    chrome.runtime.sendMessage({ type: MSG.SAVE_WINDOW_BOUNDS }).catch(() => {});
+  });
+}
+
+/**
+ * 将重复的子页无缝合并至已存在的规范页（重映射所有窗格引用并释放冗余 iframe）
+ */
+function mergeDuplicatePageInto(dupPageId, keepPageId, wsId, betterTitle = '') {
+  if (!dupPageId || !keepPageId || dupPageId === keepPageId) return;
+  iframeManager.disposePage(dupPageId);
+  iframeManager.wakePage(keepPageId);
+
+  store.update((draft) => {
+    const dws = draft.workspaces.find((w) => w.id === wsId);
+    if (!dws) return;
+    const keepPage = dws.pages.find((p) => p.id === keepPageId);
+    if (!keepPage) return;
+
+    if (betterTitle && !isGenericPageTitle(betterTitle) && (isGenericPageTitle(keepPage.title) || keepPage.title === getHostname(keepPage.url))) {
+      keepPage.title = betterTitle;
+    }
+    keepPage.lastVisitedAt = Date.now();
+
+    // 把原本显示 dupPageId 的所有窗格无缝切到 keepPageId
+    for (const pane of collectPanes(dws.layout)) {
+      if (pane.pageId === dupPageId) {
+        dws.layout = assignPageToPane(dws.layout, pane.id, keepPageId);
+      }
+    }
+
+    dws.pages = dws.pages
+      .filter((p) => p.id !== dupPageId)
+      .map((p) => (p.parentPageId === dupPageId ? { ...p, parentPageId: keepPageId } : p));
+  });
+}
+
+/**
+ * 页面无交互落地规范化：
+ * 1) 若临时子页落地后的规范 URL 命中了已有页面（如「水滴」中转页实际落地为「在线服务总结_v2」），自动合并去重！
+ * 2) 否则若临时子页 URL 从旧中转链落地到了规范链，静默同步其规范 URL 以保证后续精准去重。
+ */
+function reconcileLandedPage(pageId, landedUrl, landedTitle = '') {
+  const normalized = normalizeUrl(landedUrl);
+  if (!normalized || isAuthUrl(normalized)) return;
+
+  const found = store.findPageById(pageId);
+  if (!found) return;
+  const { page, workspace } = found;
+  if (!page.isTemp && !page.parentPageId) return;
+
+  const nextKey = dedupKey(normalized);
+  const cleanTitle = cleanPageTitle(landedTitle);
+
+  // 检查是否命中同空间已存在的另一页（按资源级 dedupKey）
+  const dupTarget = workspace.pages.find((p) => p.id !== pageId && dedupKey(p.url) === nextKey);
+  if (dupTarget) {
+    mergeDuplicatePageInto(pageId, dupTarget.id, workspace.id, cleanTitle);
+    showToast(`已自动合并重复页面「${cleanPageTitle(dupTarget.title)}」`);
+    return;
+  }
+
+  // 若是临时子页且落地 URL 更规范，静默同步（同步更新 iframeManager.entry.url 防止重载）
+  if (dedupKey(page.url) !== nextKey) {
+    iframeManager.syncEntryCanonicalUrl(pageId, normalized);
+    store.update((draft) => {
+      const target = draft.workspaces.find((w) => w.id === workspace.id)?.pages.find((p) => p.id === pageId);
+      if (target) target.url = normalized;
+    }, { reason: 'tabs-only' });
+  }
+}
+
+function upgradeGenericTitleIfNeeded(pageId, rawTitle) {
+  const cleaned = cleanPageTitle(rawTitle);
+  if (!cleaned || isGenericPageTitle(cleaned)) return;
+
+  const found = store.findPageById(pageId);
+  if (!found) return;
+  const { page, workspace } = found;
+
+  const shouldUpgrade = page.title === getHostname(page.url) || isGenericPageTitle(page.title);
+  if (shouldUpgrade) {
+    // 若升级为真实标题后，发现同父看板下已有同源同名子页（如「水滴」真实标题就是「在线服务总结_v2」），立刻合并去重！
+    if (page.parentPageId) {
+      const hostLower = getHostname(page.url).toLowerCase();
+      const titleLower = cleaned.toLowerCase();
+      const sameTitleDup = workspace.pages.find((p) => (
+        p.id !== pageId
+        && p.parentPageId === page.parentPageId
+        && getHostname(p.url).toLowerCase() === hostLower
+        && cleanPageTitle(p.title, '').toLowerCase() === titleLower
+      ));
+      if (sameTitleDup) {
+        mergeDuplicatePageInto(pageId, sameTitleDup.id, workspace.id, cleaned);
+        showToast(`已自动合并重复页面「${cleaned}」`);
+        return;
+      }
+    }
+
+    store.update((draft) => {
+      const p = draft.workspaces.find((w) => w.id === workspace.id)?.pages.find((x) => x.id === pageId);
+      if (p) p.title = cleaned;
+    }, { reason: 'tabs-only' });
+  }
 }
 
 async function bootstrap() {
+  hydrateStaticIcons();
   await store.init();
 
-  // 初始化 Alt+K 极速命令面板
+  omnibox = new SmartOmnibox({
+    popoverEl: $('omnibox-popover'),
+    inputEl: $('omnibox-input'),
+    listEl: $('omnibox-list'),
+    engineSelectEl: $('omnibox-engine'),
+    footHintEl: $('omnibox-foot-hint'),
+    store,
+    onOpenUrl: (url, title) => addPageToActiveWorkspace(url, title, null, 'center'),
+    onJumpPage: (wsId, pageId) => openPageInWorkspace(wsId, pageId),
+    onEngineChange: (engine) => store.update((d) => { d.searchEngine = engine; }, { reason: 'tabs-only' }),
+    onClose: () => appEl.classList.remove('bar-pinned-open')
+  });
+
+  startPage = new StartPageView({
+    rootEl: startPageEl,
+    store,
+    iframeManager,
+    actions: {
+      onOpenPage: (wsId, pageId) => openPageInWorkspace(wsId, pageId),
+      onOpenUrl: (url, title) => addPageToActiveWorkspace(url, title, null, 'center'),
+      onEnterWorkspace: () => leaveStartPage(),
+      onOpenAbsorb: () => openAbsorbModal(),
+      onOpenSettings: () => openSettingsModal(),
+      onEngineChange: (engine) => store.update((d) => { d.searchEngine = engine; }, { reason: 'tabs-only' }),
+      onChangeWallpaper: (wpId, customBg) => {
+        store.update((d) => {
+          d.startPageWallpaper = wpId;
+          if (typeof customBg === 'string') d.startPageCustomBg = customBg;
+        }, { reason: 'tabs-only', immediate: true });
+        startPage.render();
+      },
+      onToast: (msg) => showToast(msg)
+    }
+  });
+
   palette = new CommandPalette({
     modalEl: $('palette-modal'),
     inputEl: $('palette-input'),
@@ -1165,27 +2521,68 @@ async function bootstrap() {
     actions: {
       openPage: (wsId, pageId) => openPageInWorkspace(wsId, pageId),
       absorbSingleTab: (tab) => absorbBrowserTabs([tab], true),
-      split: (dir) => splitActiveWithPage(dir, null),
-      sleepAllBackground: () => {
-        const count = iframeManager.sleepAllBackground(store.getState());
-        showToast(count > 0 ? `已休眠 ${count} 个后台页面` : '暂无可休眠的后台页面');
+      split: (dir) => { leaveStartPage(); splitActiveWithPage(dir, null); },
+      cleanTempPages: () => cleanTemporaryPages(store.getActiveWorkspace()?.id),
+      openSnapshotModal: () => openArchiveModal('snapshots'),
+      restoreSnapshot: (snapId) => {
+        const res = restoreSnapshotToWorkspace(store.getState(), snapId);
+        if (res.workspace) {
+          isStartPageVisible = false;
+          startPage?.hide();
+          maximizedPaneId = null;
+          lastLayoutSignature = '';
+          store.replaceState(res.state);
+          showToast(`已复活专题「${res.workspace.name}」`);
+        }
       },
-      focusMainBrowser: () => chrome.runtime.sendMessage({ type: MSG.FOCUS_MAIN_BROWSER }),
+      reviveArchivedPage: (arc) => addPageToActiveWorkspace(arc.url, arc.title, null, 'center', arc.favIconUrl),
+      sleepAllBackground: () => {
+        const cnt = iframeManager.sleepAllBackground(store.getState());
+        showToast(cnt > 0 ? `已休眠 ${cnt} 个后台页面` : '暂无可休眠的后台页面');
+      },
+      toggleStartPage: () => (isStartPageVisible ? leaveStartPage() : enterStartPage()),
+      toggleFullscreen: () => toggleFullscreen(),
       toggleAutoHide: () => toggleAutoHideBar(),
-      toggleTheme: () => store.update((d) => { d.theme = d.theme === 'dark' ? 'light' : 'dark'; }, { reason: 'tabs-only' })
+      openSettings: (section = '') => openSettingsModal(section)
     }
   });
 
-  store.subscribe((_state, reason) => renderAll(reason));
+  store.subscribe((_state, reason) => {
+    // 外部入口（如 Popup 一键吸入 / 右键菜单 / 后台域名传送）注入页面时，若当前停留在起始首页则自动切入展示
+    if (reason === 'external' && isStartPageVisible) {
+      const ws = store.getActiveWorkspace();
+      const hasVisible = ws && collectPanes(ws.layout).some((p) => Boolean(p.pageId));
+      if (hasVisible) {
+        isStartPageVisible = false;
+        clearTimeout(prewarmTimer);
+        startPage?.hide();
+        lastLayoutSignature = '';
+      }
+    }
+    renderAll(reason);
+    if (isStartPageVisible) startPage?.render();
+  });
   bindEvents();
 
-  // 查询当前窗口形态（popup 纯净窗口 vs normal 普通标签页）
-  const winInfo = await chrome.runtime.sendMessage({ type: MSG.GET_WINDOW_INFO }).catch(() => null);
-  currentWindowType = winInfo?.windowType || 'normal';
-  renderWindowSwitchButton();
+  // 零 IPC 阻塞首帧渲染：开启起始首页时 0ms 秒开首页且 0 重型 iframe 挂载，彻底告别启动白屏！
+  if (store.getState()?.startPageEnabled !== false) {
+    isStartPageVisible = true;
+    renderAll('full');
+    startPage.show();
+    scheduleStartPagePrewarm();
+  } else {
+    renderAll('full');
+  }
 
-  await syncUnblockStatusUI();
-  renderAll('full');
+  const scheduleIdle = window.requestIdleCallback || ((fn) => setTimeout(fn, 120));
+  scheduleIdle(() => {
+    chrome.runtime.sendMessage({ type: MSG.GET_WINDOW_INFO })
+      .then((info) => { currentWindowType = info?.windowType || 'normal'; })
+      .catch(() => {});
+    runAutoArchiveExpiredTempPages();
+  });
+
+  setInterval(runAutoArchiveExpiredTempPages, 30 * 60 * 1000);
 }
 
 bootstrap();

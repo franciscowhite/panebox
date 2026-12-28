@@ -1,40 +1,39 @@
-// 高性能零刷新 iframe 投影与内存治理引擎
-// 核心特性：
-// 1. 固定舞台投影：iframe 永不因分屏/切换容器而移动 DOM 节点，100% 保留 BI 筛选器与滚动位置
-// 2. rAF 读写分离批处理：杜绝拖动分割线时的强制同步重排（Zero Layout Thrashing），60fps 丝滑
-// 3. LRU 自动内存回收：超出 maxAlivePages 上限时自动休眠最久未用且未钉住的后台看板，防止内存爆炸
-// 4. Page Visibility 感知定时刷新：窗口切后台暂停刷新，切回前台自动补刷
+// 高性能零刷新 iframe 投影与极限低负载内存治理引擎（v2.1）
+// 1. 固定舞台投影 + 单 ResizeObserver + rAF 读写分离批处理（Zero Layout Thrashing）
+// 2. 彻底 GC 销毁：休眠/关闭重型 BI iframe 前先置 about:blank 强制卸载 ECharts/Canvas 渲染内存再移除 DOM
+// 3. 双保险内存治理：LRU 活跃上限 + 闲置超时自动休眠 + Page Visibility 感知定时刷新
 
 import { collectPanes, findPane } from '../shared/layout-tree.js';
+import { escapeHtml, getHostname, cleanPageTitle } from '../shared/url-utils.js';
 
 export class IframeManager {
-  constructor({ stageHostEl, layoutRootEl, iframeStageEl, onLifecycleChange }) {
+  constructor({ stageHostEl, layoutRootEl, iframeStageEl, getState, onLifecycleChange }) {
     this.stageHostEl = stageHostEl;
     this.layoutRootEl = layoutRootEl;
     this.iframeStageEl = iframeStageEl;
+    this.getState = getState || (() => null);
     this.onLifecycleChange = onLifecycleChange || (() => {});
 
-    // poolKey -> { wrap, iframe, pageId, url, lastActiveAt, lastRect, loading }
+    // poolKey -> { wrap, iframe, veil, pageId, url, liveUrl, liveTitle, lastActiveAt, lastRect, loading, settledAt, veilTimer }
     this.pool = new Map();
     this.sleepingIds = new Set();
     this.loadingIds = new Set();
     this.activeKeys = new Map(); // poolKey -> { paneId, page }
-
-    // 定时刷新：pageId -> { sec, timerId, lastRefreshAt, missedWhileHidden }
     this.refreshTimers = new Map();
-
-    // rAF 几何同步合并器
+    this.pendingUnloadClicks = new Map(); // pageId -> { clickedTitle, fromUrl, ts }
+    this.userInteractions = new Map(); // pageId -> { clickedTitle, fromUrl, ts }
+    this.splitCooldownUntil = new Map(); // pageId -> timestamp
     this._rafId = null;
 
     this._bindObservers();
+    this._startIdleReaper();
   }
 
   _bindObservers() {
+    // 仅使用单个 ResizeObserver 观察主舞台（避免与 window.resize 重复触发测量）
     this._ro = new ResizeObserver(() => this.scheduleSyncRects());
     this._ro.observe(this.stageHostEl);
-    window.addEventListener('resize', () => this.scheduleSyncRects());
 
-    // 页面可见性感知：隐藏时暂停刷 BI，回到前台补刷到期页
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         const now = Date.now();
@@ -49,13 +48,102 @@ export class IframeManager {
     });
   }
 
-  isSleeping(pageId) {
-    return this.sleepingIds.has(pageId);
+  /**
+   * 彻底卸载 iframe：先导航到 about:blank 强制销毁子文档与 Canvas/ECharts 堆内存，再移除 DOM
+   */
+  _teardownEntry(entry) {
+    if (entry.veilTimer) clearTimeout(entry.veilTimer);
+    try {
+      entry.wrap.classList.add('hidden-keepalive');
+      entry.iframe.src = 'about:blank';
+    } catch {
+      // 忽略
+    }
+    setTimeout(() => {
+      try {
+        entry.wrap.remove();
+      } catch {
+        // 忽略
+      }
+    }, 45);
   }
 
-  isLoading(pageId) {
-    return this.loadingIds.has(pageId);
+  _setEntryLoading(entry, isLoading, pageTitle = '', pageUrl = '') {
+    entry.loading = isLoading;
+    if (entry.veilTimer) {
+      clearTimeout(entry.veilTimer);
+      entry.veilTimer = null;
+    }
+    if (!entry.veil) return;
+
+    if (isLoading) {
+      if (pageTitle || pageUrl) {
+        const titleEl = entry.veil.querySelector('.pane-loading-title');
+        const hostEl = entry.veil.querySelector('.pane-loading-host');
+        if (titleEl) titleEl.textContent = cleanPageTitle(pageTitle, getHostname(pageUrl || entry.url));
+        if (hostEl) hostEl.textContent = getHostname(pageUrl || entry.url);
+      }
+      entry.veil.classList.remove('done');
+      // 兜底：最多展示 7 秒，避免部分站点长轮询导致加载层不退
+      entry.veilTimer = setTimeout(() => {
+        entry.veil?.classList.add('done');
+      }, 7000);
+    } else {
+      entry.veil.classList.add('done');
+    }
   }
+
+  markFrameReady(pageId) {
+    let changed = false;
+    for (const entry of this.pool.values()) {
+      if (entry.pageId === pageId) {
+        if (!entry.settledAt) entry.settledAt = Date.now();
+        if (entry.loading) {
+          this._setEntryLoading(entry, false);
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      const stillLoading = Array.from(this.pool.values()).some((e) => e.pageId === pageId && e.loading);
+      if (!stillLoading) {
+        this.loadingIds.delete(pageId);
+        this.onLifecycleChange();
+      }
+    }
+  }
+
+  _startIdleReaper() {
+    this._idleTimer = setInterval(() => {
+      const state = this.getState();
+      const minutes = Number(state?.idleSleepMinutes) || 0;
+      if (minutes <= 0) return;
+
+      const cutoff = Date.now() - minutes * 60 * 1000;
+      let reaped = 0;
+
+      for (const [poolKey, entry] of Array.from(this.pool.entries())) {
+        if (this.activeKeys.has(poolKey)) continue;
+        if (entry.lastActiveAt > cutoff) continue;
+        const page = this._findPage(state, entry.pageId);
+        if (page && (page.pinned || page.refreshSec > 0)) continue;
+
+        this._teardownEntry(entry);
+        this.pool.delete(poolKey);
+        this.sleepingIds.add(entry.pageId);
+        this.loadingIds.delete(entry.pageId);
+        reaped += 1;
+      }
+
+      if (reaped > 0) {
+        this.syncRefreshTimers(state);
+        this.onLifecycleChange();
+      }
+    }, 60 * 1000);
+  }
+
+  isSleeping(pageId) { return this.sleepingIds.has(pageId); }
+  isLoading(pageId) { return this.loadingIds.has(pageId); }
 
   isAlive(pageId) {
     if (this.sleepingIds.has(pageId)) return false;
@@ -65,52 +153,66 @@ export class IframeManager {
     return false;
   }
 
+  getVisiblePageIds() {
+    const ids = new Set();
+    for (const info of this.activeKeys.values()) ids.add(info.page.id);
+    return ids;
+  }
+
   getStats(state) {
     const aliveUnique = new Set();
-    for (const entry of this.pool.values()) {
-      aliveUnique.add(entry.pageId);
-    }
+    for (const entry of this.pool.values()) aliveUnique.add(entry.pageId);
     let totalPages = 0;
+    let tempPages = 0;
     for (const ws of state?.workspaces || []) {
       totalPages += ws.pages.length;
+      tempPages += ws.pages.filter((p) => p.isTemp && !p.pinned).length;
     }
+    const heapBytes = performance?.memory?.usedJSHeapSize || 0;
     return {
       aliveCount: aliveUnique.size,
-      sleepingCount: this.sleepingIds.size,
-      totalPages
+      sleepingCount: Math.max(0, totalPages - aliveUnique.size),
+      totalPages,
+      tempPages,
+      shellHeapMb: heapBytes > 0 ? (heapBytes / (1024 * 1024)).toFixed(1) : null
     };
   }
 
-  wakePage(pageId) {
-    this.sleepingIds.delete(pageId);
-  }
+  wakePage(pageId) { this.sleepingIds.delete(pageId); }
 
   sleepPage(pageId) {
     this.sleepingIds.add(pageId);
     this.loadingIds.delete(pageId);
-    for (const [key, entry] of this.pool.entries()) {
+    for (const [key, entry] of Array.from(this.pool.entries())) {
       if (entry.pageId === pageId) {
-        entry.wrap.remove();
+        this._teardownEntry(entry);
         this.pool.delete(key);
       }
     }
   }
 
-  /**
-   * 一键休眠所有当前不可见（后台）的未钉住页面，瞬间释放数 GB 内存
-   */
-  sleepAllBackground(state) {
-    const visiblePageIds = new Set();
-    for (const info of this.activeKeys.values()) {
-      visiblePageIds.add(info.page.id);
+  disposePage(pageId) {
+    this.sleepingIds.delete(pageId);
+    this.loadingIds.delete(pageId);
+    this.pendingUnloadClicks.delete(pageId);
+    this.userInteractions.delete(pageId);
+    this.splitCooldownUntil.delete(pageId);
+    for (const [key, entry] of Array.from(this.pool.entries())) {
+      if (entry.pageId === pageId) {
+        this._teardownEntry(entry);
+        this.pool.delete(key);
+      }
     }
+  }
 
+  sleepAllBackground(state) {
+    const visiblePageIds = this.getVisiblePageIds();
     let slept = 0;
     for (const [key, entry] of Array.from(this.pool.entries())) {
       if (visiblePageIds.has(entry.pageId)) continue;
       const pageMeta = this._findPage(state, entry.pageId);
       if (pageMeta?.pinned) continue;
-      entry.wrap.remove();
+      this._teardownEntry(entry);
       this.pool.delete(key);
       this.sleepingIds.add(entry.pageId);
       this.loadingIds.delete(entry.pageId);
@@ -126,7 +228,8 @@ export class IframeManager {
     for (const entry of this.pool.values()) {
       if (entry.pageId === pageId) {
         hit = true;
-        entry.loading = true;
+        entry.liveUrl = entry.url;
+        this._setEntryLoading(entry, true, entry.liveTitle, entry.url);
         this.loadingIds.add(pageId);
         entry.iframe.src = entry.url;
       }
@@ -135,8 +238,226 @@ export class IframeManager {
   }
 
   /**
-   * 同步舞台与当前激活工作区的可见窗格，并执行 LRU 内存回收
+   * 匹配消息来源的面板 iframe：
+   * - allowNested = false（默认）：仅严格匹配直接挂载在舞台上的顶层面板 iframe（防内嵌子组件/客服挂件误触发路由拆分）
+   * - allowNested = true：仅用于用户主动点击外链 OPEN_CHILD 时，向上查找归属的父看板
    */
+  findSourceByWindow(win, { allowNested = false } = {}) {
+    if (!win) return null;
+    const chain = [win];
+    if (allowNested) {
+      let cur = win;
+      for (let depth = 0; depth < 4 && cur && cur !== window; depth += 1) {
+        try {
+          if (!cur.parent || cur.parent === cur) break;
+          cur = cur.parent;
+          chain.push(cur);
+        } catch {
+          break;
+        }
+      }
+    }
+
+    for (const candidate of chain) {
+      for (const [poolKey, entry] of this.pool.entries()) {
+        try {
+          if (entry.iframe.contentWindow === candidate) {
+            const activeInfo = this.activeKeys.get(poolKey);
+            return { poolKey, pageId: entry.pageId, paneId: activeInfo?.paneId || null, entry };
+          }
+        } catch {
+          // 忽略
+        }
+      }
+    }
+    return null;
+  }
+
+  recordUserInteraction(pageId, meta = {}) {
+    this.userInteractions.set(pageId, {
+      clickedTitle: meta.clickedTitle || '',
+      fromUrl: meta.fromUrl || '',
+      ts: Date.now()
+    });
+  }
+
+  getRecentInteraction(pageId, maxAgeMs = 15000) {
+    const rec = this.userInteractions.get(pageId);
+    if (!rec) return null;
+    if (Date.now() - rec.ts > maxAgeMs) {
+      this.userInteractions.delete(pageId);
+      return null;
+    }
+    return rec;
+  }
+
+  clearInteraction(pageId) {
+    this.userInteractions.delete(pageId);
+    this.pendingUnloadClicks.delete(pageId);
+  }
+
+  markSplitCooldown(pageId, ms = 2500) {
+    this.splitCooldownUntil.set(pageId, Date.now() + ms);
+  }
+
+  isInSplitCooldown(pageId) {
+    const until = this.splitCooldownUntil.get(pageId) || 0;
+    return Date.now() < until;
+  }
+
+  syncEntryCanonicalUrl(pageId, canonicalUrl) {
+    if (!canonicalUrl) return;
+    for (const entry of this.pool.values()) {
+      if (entry.pageId === pageId) {
+        entry.url = canonicalUrl;
+        entry.liveUrl = canonicalUrl;
+      }
+    }
+  }
+
+  recordUnloadClick(pageId, meta) {
+    this.pendingUnloadClicks.set(pageId, { ...meta, ts: Date.now() });
+    this.recordUserInteraction(pageId, meta);
+  }
+
+  consumeRecentUnloadClick(pageId) {
+    const rec = this.pendingUnloadClicks.get(pageId);
+    this.pendingUnloadClicks.delete(pageId);
+    if (!rec || Date.now() - rec.ts > 15000) return null;
+    return rec;
+  }
+
+  updateLiveNav(pageId, liveUrl, liveTitle = '') {
+    for (const entry of this.pool.values()) {
+      if (entry.pageId === pageId) {
+        if (liveUrl) entry.liveUrl = liveUrl;
+        if (liveTitle) entry.liveTitle = liveTitle;
+      }
+    }
+  }
+
+  getLiveNav(pageId) {
+    for (const entry of this.pool.values()) {
+      if (entry.pageId === pageId) {
+        return { url: entry.liveUrl || entry.url, title: entry.liveTitle || '' };
+      }
+    }
+    return null;
+  }
+
+  sendFrameCommand(pageId, payload) {
+    for (const entry of this.pool.values()) {
+      if (entry.pageId === pageId) {
+        try {
+          entry.iframe.contentWindow?.postMessage({ __panebox: 'PANEBOX_FRAME_BRIDGE_V2', ...payload }, '*');
+        } catch {
+          // 忽略
+        }
+      }
+    }
+  }
+
+  broadcastConfig(autoSplitSpaNav) {
+    for (const entry of this.pool.values()) {
+      try {
+        entry.iframe.contentWindow?.postMessage({
+          __panebox: 'PANEBOX_FRAME_BRIDGE_V2',
+          type: 'SYNC_CONFIG',
+          autoSplitSpaNav: Boolean(autoSplitSpaNav)
+        }, '*');
+      } catch {
+        // 忽略
+      }
+    }
+  }
+
+  /**
+   * 停留在起始首页时隐藏全部舞台 iframe，0 挂载零抢占带宽
+   */
+  hideAllForStartPage() {
+    this.activeKeys = new Map();
+    for (const entry of this.pool.values()) {
+      entry.wrap.classList.add('hidden-keepalive');
+      entry.lastRect = null;
+    }
+  }
+
+  /**
+   * 首页停留时可选低优先级预热 1 个目标页面（挂载在隐藏保活层，点开时 0ms 秒出）
+   */
+  prewarmPage(page) {
+    if (!page || this.sleepingIds.has(page.id)) return;
+    if (this.pool.has(page.id)) return;
+    const entry = this._createPoolEntry(page.id, page, Date.now());
+    entry.wrap.classList.add('hidden-keepalive');
+  }
+
+  _createPoolEntry(poolKey, page, now) {
+    const wrap = document.createElement('div');
+    wrap.className = 'pane-iframe-wrap';
+    wrap.dataset.poolKey = poolKey;
+
+    const iframe = document.createElement('iframe');
+    iframe.setAttribute('allow', 'clipboard-read; clipboard-write; fullscreen; autoplay; camera; microphone');
+    iframe.setAttribute('referrerpolicy', 'no-referrer-when-downgrade');
+
+    const veil = document.createElement('div');
+    veil.className = 'pane-loading-veil';
+    veil.innerHTML = `
+      <div class="pane-loading-bar"></div>
+      <div class="pane-loading-card">
+        <span class="pane-loading-spinner"></span>
+        <div class="pane-loading-meta">
+          <div class="pane-loading-title">${escapeHtml(cleanPageTitle(page.title, getHostname(page.url)))}</div>
+          <div class="pane-loading-host">${escapeHtml(getHostname(page.url))}</div>
+        </div>
+      </div>
+    `;
+
+    const entry = {
+      wrap,
+      iframe,
+      veil,
+      pageId: page.id,
+      url: page.url,
+      liveUrl: page.url,
+      liveTitle: page.title || '',
+      lastActiveAt: now,
+      lastRect: null,
+      loading: true,
+      settledAt: 0,
+      veilTimer: null
+    };
+
+    this.loadingIds.add(page.id);
+    this._setEntryLoading(entry, true, page.title, page.url);
+
+    iframe.addEventListener('load', () => {
+      if (!entry.settledAt) entry.settledAt = Date.now();
+      this._setEntryLoading(entry, false);
+      try {
+        iframe.contentWindow?.postMessage({
+          __panebox: 'PANEBOX_FRAME_BRIDGE_V2',
+          type: 'SYNC_CONFIG',
+          autoSplitSpaNav: Boolean(this.getState()?.autoSplitSpaNav)
+        }, '*');
+      } catch {
+        // 忽略
+      }
+      const stillLoading = Array.from(this.pool.values()).some((e) => e.pageId === page.id && e.loading);
+      if (!stillLoading) {
+        this.loadingIds.delete(page.id);
+        this.onLifecycleChange();
+      }
+    });
+
+    iframe.src = page.url;
+    wrap.append(iframe, veil);
+    this.iframeStageEl.appendChild(wrap);
+    this.pool.set(poolKey, entry);
+    return entry;
+  }
+
   syncStage(state, activeWorkspace, maximizedPaneId = null) {
     if (!state || !activeWorkspace) return;
 
@@ -160,61 +481,29 @@ export class IframeManager {
       visibleSlots.push({ poolKey, paneId: pane.id, page });
     }
 
-    // 创建或更新可见 iframe
     for (const { poolKey, page } of visibleSlots) {
       const existing = this.pool.get(poolKey);
       if (!existing) {
-        const wrap = document.createElement('div');
-        wrap.className = 'pane-iframe-wrap';
-        wrap.dataset.poolKey = poolKey;
-
-        const iframe = document.createElement('iframe');
-        iframe.setAttribute('allow', 'clipboard-read; clipboard-write; fullscreen; autoplay; camera; microphone');
-        iframe.setAttribute('referrerpolicy', 'no-referrer-when-downgrade');
-
-        const entry = {
-          wrap,
-          iframe,
-          pageId: page.id,
-          url: page.url,
-          lastActiveAt: now,
-          lastRect: null,
-          loading: true
-        };
-
-        this.loadingIds.add(page.id);
-        iframe.addEventListener('load', () => {
-          entry.loading = false;
-          // 仅当同一 pageId 无其他仍在加载的副本时移除加载态
-          const stillLoading = Array.from(this.pool.values()).some((e) => e.pageId === page.id && e.loading);
-          if (!stillLoading) {
-            this.loadingIds.delete(page.id);
-            this.onLifecycleChange();
-          }
-        });
-
-        iframe.src = page.url;
-        wrap.appendChild(iframe);
-        this.iframeStageEl.appendChild(wrap);
-        this.pool.set(poolKey, entry);
+        this._createPoolEntry(poolKey, page, now);
       } else {
         existing.lastActiveAt = now;
         if (existing.url !== page.url) {
           existing.url = page.url;
-          existing.loading = true;
+          existing.liveUrl = page.url;
+          existing.settledAt = 0;
+          this._setEntryLoading(existing, true, page.title, page.url);
           this.loadingIds.add(page.id);
           existing.iframe.src = page.url;
         }
       }
     }
 
-    // 清理已删除或休眠的 iframe，更新可见性类
     for (const [poolKey, entry] of Array.from(this.pool.entries())) {
       const pageMeta = this._findPage(state, entry.pageId);
       const isReplica = poolKey.includes('::');
 
       if (!pageMeta || this.sleepingIds.has(entry.pageId) || (isReplica && !nextActiveKeys.has(poolKey))) {
-        entry.wrap.remove();
+        this._teardownEntry(entry);
         this.pool.delete(poolKey);
         this.loadingIds.delete(entry.pageId);
         continue;
@@ -222,22 +511,15 @@ export class IframeManager {
 
       const visible = nextActiveKeys.has(poolKey);
       entry.wrap.classList.toggle('hidden-keepalive', !visible);
-      if (!visible) {
-        entry.lastRect = null;
-      }
+      if (!visible) entry.lastRect = null;
     }
 
     this.activeKeys = nextActiveKeys;
-
-    // 执行 LRU 内存上限保护
     this._enforceMemoryLimit(state);
     this.syncRefreshTimers(state);
     this.scheduleSyncRects();
   }
 
-  /**
-   * LRU 自动休眠：保证后台重型 BI 看板不超过 maxAlivePages 上限
-   */
   _enforceMemoryLimit(state) {
     const limit = Number(state.maxAlivePages) || 0;
     if (limit <= 0) return;
@@ -245,7 +527,6 @@ export class IframeManager {
     const aliveEntries = Array.from(this.pool.entries());
     if (aliveEntries.length <= limit) return;
 
-    // 筛选可安全回收的候选：当前不在屏 + 非副本 + 未钉住 + 未开启定时刷新
     const candidates = aliveEntries
       .filter(([poolKey, entry]) => {
         if (this.activeKeys.has(poolKey)) return false;
@@ -260,7 +541,7 @@ export class IframeManager {
     let evicted = 0;
     for (const [poolKey, entry] of candidates) {
       if (excess <= 0) break;
-      entry.wrap.remove();
+      this._teardownEntry(entry);
       this.pool.delete(poolKey);
       this.sleepingIds.add(entry.pageId);
       this.loadingIds.delete(entry.pageId);
@@ -268,14 +549,9 @@ export class IframeManager {
       evicted += 1;
     }
 
-    if (evicted > 0) {
-      this.onLifecycleChange();
-    }
+    if (evicted > 0) this.onLifecycleChange();
   }
 
-  /**
-   * rAF 合并调度几何同步（避免一帧内多次测量）
-   */
   scheduleSyncRects() {
     if (this._rafId !== null) return;
     this._rafId = requestAnimationFrame(() => {
@@ -284,13 +560,9 @@ export class IframeManager {
     });
   }
 
-  /**
-   * 读写分离批处理：先批量读，再统一写，彻底消除强制同步回流
-   */
   _flushSyncRects() {
     if (this.activeKeys.size === 0) return;
 
-    // Phase 1: 纯读
     const hostRect = this.stageHostEl.getBoundingClientRect();
     const updates = [];
 
@@ -312,7 +584,6 @@ export class IframeManager {
       }
     }
 
-    // Phase 2: 纯写（GPU 合成层位移，丝滑无抖动）
     for (const { entry, left, top, width, height } of updates) {
       entry.wrap.style.transform = `translate3d(${left}px, ${top}px, 0)`;
       entry.wrap.style.width = `${width}px`;

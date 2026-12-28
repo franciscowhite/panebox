@@ -4,80 +4,75 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PaneBox — 极简分屏网页容器</title>
-  <link rel="icon" type="image/png" href="/icons/icon48.png" />
+  <link rel="icon" type="image/png" sizes="48x48" href="/icons/icon48.png?v=2.2.1" />
+  <link rel="icon" type="image/png" sizes="16x16" href="/icons/icon16.png?v=2.2.1" />
   <link rel="stylesheet" href="styles/workspace.css" />
 </head>
 <body data-theme="light">
   <div id="app" class="app-shell">
-    <!-- 自动隐藏模式顶部 6px 感应条 -->
+    <!-- 自动隐藏模式顶部 6px 悬浮唤出感应条 -->
     <div id="topbar-hover-sensor" class="topbar-hover-sensor"></div>
 
-    <!-- 唯一 36px 超紧凑一体化极简顶栏 -->
+    <!-- 36px 极简高容量瑞士风顶栏：左区下拉空间(~115px) + 中区宽敞标签(82%+) + 右区4高频图标与收纳菜单(~145px) -->
     <header id="topbar" class="topbar">
-      <!-- 左区：容器空间切换 -->
+      <!-- 左区：紧凑下拉工作空间切换器（窗口标题栏已展示品牌图标，顶栏保持极致纯净） -->
       <div class="topbar-left">
-        <img src="/icons/icon48.png" alt="PaneBox" class="brand-logo" title="PaneBox 极简分屏网页容器" />
-        <div id="workspace-strip" class="workspace-strip"></div>
-        <button id="btn-new-workspace" class="chip-icon-btn" title="新建容器空间">+</button>
+        <button id="btn-ws-dropdown" class="ws-switcher-btn" aria-haspopup="menu" title="切换或管理工作空间"></button>
       </div>
 
       <span class="bar-sep"></span>
 
-      <!-- 中区：无限多开页面标签条（支持拖拽排序 / 拖入窗格五区分裂 / 双击改名 / 右键菜单） -->
+      <!-- 中区：防裂变页面标签条（82%+ 黄金空间） + 万能地址搜索 `+` -->
       <div class="topbar-center">
         <div id="page-strip" class="page-strip"></div>
-        <div class="page-strip-actions">
-          <button id="btn-quick-add" class="chip-icon-btn" title="添加网址（Alt+N）">+</button>
-          <button id="btn-open-absorb" class="chip-text-btn" title="跨窗口一键吸入已打开的 BI / 飞书标签页">⬇ 吸入</button>
-          <button id="btn-open-palette" class="chip-kbd-btn" title="全局极速搜索页面、外部标签与指令（Alt+K）">🔍 <span>Alt+K</span></button>
-        </div>
+        <button id="btn-omnibox" class="icon-tool-btn omnibox-trigger" aria-label="新建或搜索" title="输入网址、搜书签/历史或直接网页搜索（Alt+N / Ctrl+L）"></button>
       </div>
 
       <span class="bar-sep"></span>
 
-      <!-- 右区：智能窗口切换与分屏控制（保留底部系统任务栏，绝不误触霸屏全屏） -->
+      <!-- 右区：漂移返回 + 用户可自定义快捷图标区 + 更多收纳菜单 -->
       <div class="topbar-right">
-        <button id="btn-window-switch" class="chip-window-btn" title="隐藏浏览器地址栏与书签栏，同时完整保留底部 Windows 任务栏">🪟 隐藏地址栏</button>
-        <button id="btn-split-h" class="bar-icon-btn" title="向右分裂当前窗格（左右并排）">◫</button>
-        <button id="btn-split-v" class="bar-icon-btn" title="向下分裂当前窗格（上下并排）">⬓</button>
-        <button id="btn-auto-hide" class="bar-icon-btn" title="自动隐藏顶栏（鼠标碰屏幕顶边滑出，Alt+H）">⌃</button>
-        <button id="btn-more-menu" class="bar-icon-btn" title="内存治理 / 主题 / 导入导出 / 更多">⋯</button>
+        <button id="btn-nav-home" class="icon-tool-btn active hidden" aria-label="返回原看板" title="当前页已偏离原看板，点此一键返回"></button>
+        <div id="toolbar-custom-actions" class="toolbar-custom-actions"></div>
+        <button id="btn-more-menu" class="icon-tool-btn more-btn-wrap" aria-label="更多操作与设置" title="更多操作、自定义顶栏与设置"></button>
       </div>
     </header>
 
-    <!-- 极简主舞台（单窗格零边距无缝贴边，多窗格支持五区拖拽分裂） -->
+    <!-- 零边距纯净主舞台 -->
     <main id="stage-host" class="stage-host">
       <div id="layout-root" class="layout-root"></div>
       <div id="iframe-stage" class="iframe-stage"></div>
+      <section id="start-page" class="start-page hidden" aria-label="PaneBox 起始首页"></section>
     </main>
   </div>
 
-  <!-- 悬浮输入气泡：快速添加网址 -->
-  <div id="quick-add-popover" class="popover hidden">
-    <form id="quick-add-form" class="popover-form">
-      <input id="quick-url-input" type="text" placeholder="粘贴 BI 看板、飞书文档或任意网址回车..." autocomplete="off" />
-      <button type="submit" class="btn-primary btn-sm">打开</button>
-    </form>
+  <!-- 悬浮下拉：工作空间切换与管理菜单 -->
+  <div id="ws-dropdown" class="dropdown-panel hidden"></div>
+
+  <!-- 悬浮下拉：万能地址搜索栏（网址直达 + 书签/历史联想 + 搜索引擎） -->
+  <div id="omnibox-popover" class="omnibox-popover hidden">
+    <div class="omnibox-input-row">
+      <span id="omnibox-search-icon" class="omnibox-lead-icon"></span>
+      <input id="omnibox-input" type="text" placeholder="输入网址、搜书签/历史，或直接输入关键词搜索..." autocomplete="off" />
+      <select id="omnibox-engine" class="omnibox-engine-select" title="默认搜索引擎">
+        <option value="bing">Bing</option>
+        <option value="google">Google</option>
+        <option value="baidu">百度</option>
+      </select>
+    </div>
+    <div id="omnibox-list" class="omnibox-list"></div>
+    <div class="omnibox-foot">
+      <span>↑↓ 切换</span>
+      <span>Enter 直达 / 搜索</span>
+      <span id="omnibox-foot-hint">实时联想容器页面、Chrome 书签与浏览历史</span>
+    </div>
   </div>
 
-  <!-- 更多与性能治理菜单 -->
-  <div id="more-menu" class="context-menu hidden">
-    <div id="memory-stats-row" class="menu-stat-row">运行中 0 页 · 已休眠 0 页</div>
-    <button id="menu-sleep-bg" class="menu-item">💤 一键休眠所有后台页面（省内存）</button>
-    <button id="menu-alive-limit" class="menu-item">🧠 内存自动休眠上限：6 页</button>
-    <div class="menu-divider"></div>
-    <button id="menu-theme" class="menu-item">🌗 切换浅色 / 深色主题</button>
-    <button id="menu-unblock" class="menu-item">
-      <span id="unblock-dot" class="status-dot active"></span>
-      <span id="unblock-label">iframe 嵌入解锁：已开启</span>
-    </button>
-    <button id="menu-fullscreen" class="menu-item">⛶ 浏览器沉浸全屏（备选，会隐藏任务栏）</button>
-    <div class="menu-divider"></div>
-    <button id="menu-export" class="menu-item">⬇ 导出容器布局 JSON</button>
-    <button id="menu-import" class="menu-item">⬆ 导入容器布局 JSON</button>
-    <button id="menu-help" class="menu-item">⌨ 快捷键与使用技巧</button>
-    <input id="import-file-input" type="file" accept="application/json" hidden />
-  </div>
+  <!-- 悬浮下拉：右上角收纳菜单 -->
+  <div id="more-dropdown" class="context-menu hidden"></div>
+
+  <!-- 悬浮抽屉：看板衍生子页折叠列表 -->
+  <div id="children-popover" class="children-popover hidden"></div>
 
   <!-- 动态右键上下文菜单 -->
   <div id="ctx-menu" class="context-menu hidden"></div>
@@ -86,29 +81,29 @@
   <div id="palette-modal" class="modal-backdrop palette-backdrop hidden">
     <div class="palette-card">
       <div class="palette-input-wrap">
-        <span class="palette-search-icon">🔍</span>
-        <input id="palette-input" type="text" placeholder="搜索任意容器页面、外部浏览器标签（回车即吸入）或快捷指令..." autocomplete="off" />
-        <kbd class="palette-esc">ESC</kbd>
+        <span id="palette-search-icon" class="palette-search-icon"></span>
+        <input id="palette-input" type="text" placeholder="搜索活跃页面、已封存专题、历史归档或外部标签（回车直达）..." autocomplete="off" />
+        <kbd class="kbd-tag">ESC</kbd>
       </div>
       <div id="palette-list" class="palette-list"></div>
       <div class="palette-footer">
         <span>↑↓ 选择</span>
         <span>Enter 确认</span>
-        <span>支持跨容器搜别名与直接吸入外部标签</span>
+        <span>支持跨空间直达与一键复活历史数据源</span>
       </div>
     </div>
   </div>
 
-  <!-- 弹窗：跨窗口一键吸入标签页 -->
+  <!-- 弹窗：跨窗口吸入标签页 -->
   <div id="absorb-modal" class="modal-backdrop hidden">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>从浏览器所有窗口吸入标签页</h3>
-        <button class="bar-icon-btn modal-close" data-close="absorb-modal">✕</button>
+        <h3>跨窗口吸入浏览器标签页</h3>
+        <button class="icon-tool-btn modal-close" data-close="absorb-modal" aria-label="关闭"></button>
       </div>
       <div class="modal-body">
         <div class="absorb-toolbar">
-          <input id="absorb-search" type="text" placeholder="按标题或网址过滤（如 BI、飞书、ETL）..." />
+          <input id="absorb-search" type="text" placeholder="按标题或域名过滤（如 BI、ETL、飞书）..." />
           <label class="checkbox-label">
             <input id="absorb-select-all" type="checkbox" /> 全选
           </label>
@@ -120,63 +115,257 @@
           <input id="absorb-close-origin" type="checkbox" checked /> 吸入后自动关闭原标签页
         </label>
         <div class="modal-actions">
-          <button class="btn-secondary modal-close" data-close="absorb-modal">取消</button>
-          <button id="btn-confirm-absorb" class="btn-primary">吸入选中页面</button>
+          <button class="btn-outline modal-close" data-close="absorb-modal">取消</button>
+          <button id="btn-confirm-absorb" class="btn-solid">吸入选中页面</button>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- 弹窗：新建 / 编辑容器 -->
+  <!-- 弹窗：专题封存与历史档案 -->
+  <div id="archive-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3>专题封存与历史档案</h3>
+        <button class="icon-tool-btn modal-close" data-close="archive-modal" aria-label="关闭"></button>
+      </div>
+      <div class="modal-body archive-body">
+        <div class="archive-banner">
+          <div>
+            <div class="archive-banner-title">将当前工作空间封存为 0 内存专题快照</div>
+            <div class="archive-banner-sub">阶段性复盘完成后一键打包释放全部内存，后续随时整组复活。</div>
+          </div>
+          <form id="snapshot-form" class="snapshot-form">
+            <input id="snapshot-name-input" type="text" placeholder="专题名称，如：12月在线复盘" maxlength="32" />
+            <button type="submit" class="btn-accent btn-sm">封存当前空间</button>
+          </form>
+        </div>
+
+        <div class="segment-tabs" id="archive-tabs">
+          <button type="button" class="seg-tab active" data-tab="snapshots">已封存专题 <span id="snap-count" class="num-pill">0</span></button>
+          <button type="button" class="seg-tab" data-tab="history">历史归档页面 <span id="hist-count" class="num-pill">0</span></button>
+        </div>
+
+        <div id="archive-content" class="archive-content"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：工程级设置与内存治理中心 -->
+  <div id="settings-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3>工作台设置与性能治理</h3>
+        <button class="icon-tool-btn modal-close" data-close="settings-modal" aria-label="关闭"></button>
+      </div>
+      <div class="modal-body settings-body">
+        <div class="metrics-grid">
+          <div class="metric-card">
+            <span class="metric-label">活跃保活页</span>
+            <span id="stat-alive" class="metric-value accent">0</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">休眠 0 内存页</span>
+            <span id="stat-sleep" class="metric-value">0</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">容器外壳堆内存</span>
+            <span id="stat-heap" class="metric-value">--</span>
+          </div>
+          <div class="metric-card action-cell">
+            <button id="btn-sleep-bg-now" class="btn-outline btn-sm" style="width:100%;">休眠全部后台页</button>
+            <button id="btn-clean-temp-now" class="btn-outline btn-sm" style="width:100%;">清理临时页 (<span id="stat-temp-inline">0</span>)</button>
+          </div>
+        </div>
+
+        <div class="setting-group" id="setting-group-toolbar">
+          <div class="setting-group-title setting-group-head-row">
+            <span>顶栏右侧快捷按钮自定义</span>
+            <button type="button" id="btn-reset-toolbar" class="text-link-btn">恢复默认</button>
+          </div>
+          <div class="setting-row col-row">
+            <div class="setting-info">
+              <div class="setting-name">选择直接展示在顶栏右侧的按钮</div>
+              <div class="setting-desc">勾选的按钮常驻顶栏右侧，未勾选的操作自动收纳进右侧「更多」菜单，实时生效</div>
+            </div>
+            <div id="toolbar-custom-grid" class="toolbar-custom-grid"></div>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <div class="setting-group-title">极速启动首页与背景壁纸</div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">打开容器时默认展示极速起始首页</div>
+              <div class="setting-desc">0ms 秒开高颜值看板中枢，不立即加载重型 BI 页面，点击卡片按需唤醒（彻底告别启动白屏）</div>
+            </div>
+            <label class="switch"><input id="set-start-page" type="checkbox" /><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">起始首页背景风格</div>
+              <div class="setting-desc">内置 4 套离线瑞士极简艺术壁纸，也可在首页右下角上传本地图片或粘贴自定义链接</div>
+            </div>
+            <select id="set-start-wallpaper" class="setting-select">
+              <option value="alpine-mist">阿尔卑斯雾影（浅色）</option>
+              <option value="warm-architect">暖砂美术馆（浅色）</option>
+              <option value="nordic-slate">北欧极光夜（深色）</option>
+              <option value="midnight-teal">深海青绿峰（深色）</option>
+              <option value="custom">自定义图片壁纸</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">首页停留时静默预热上次活跃页面</div>
+              <div class="setting-desc">关闭时 0 后台网络开销；开启后在首页停留 1.5 秒后低优先级预热上次看板</div>
+            </div>
+            <label class="switch"><input id="set-start-prewarm" type="checkbox" /><span class="slider"></span></label>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <div class="setting-group-title">防标签裂变与自动拆分</div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">容器内衍生链接自动拦截收编</div>
+              <div class="setting-desc">点击新数据源/ETL/卡片详情时自动折叠挂到当前看板下，绝不跳回主屏或退出全屏</div>
+            </div>
+            <label class="switch"><input id="set-intercept" type="checkbox" /><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">BI 内部跨页跳转自动拆为子页（防覆盖原看板）</div>
+              <div class="setting-desc">从看板点卡片数据源、点「数据准备」或在目录树切不同数据集时自动拆成子页并保留原看板；同页切 Tab 与筛选器绝不误拆</div>
+            </div>
+            <label class="switch"><input id="set-auto-split-spa" type="checkbox" /><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">拆出/拦截新子页时的默认打开方式</div>
+              <div class="setting-desc">同窗格切过去（顶栏双胶囊 0ms 切回原看板），或自动在右侧分屏对照</div>
+            </div>
+            <select id="set-child-mode" class="setting-select">
+              <option value="switch">同窗格切换显示</option>
+              <option value="split">自动右侧分屏对照</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">临时衍生页隔夜自动归档清理</div>
+              <div class="setting-desc">超过设定时长未访问的未钉住临时页自动收入历史档案并清空顶栏</div>
+            </div>
+            <select id="set-temp-hours" class="setting-select">
+              <option value="0">关闭自动归档</option>
+              <option value="12">12 小时后归档</option>
+              <option value="24">24 小时（隔夜）</option>
+              <option value="72">72 小时（3 天）</option>
+            </select>
+          </div>
+          <div class="setting-row col-row">
+            <div class="setting-info">
+              <div class="setting-name">主屏域名自动传送规则（可选）</div>
+              <div class="setting-desc">容器已开启时，主屏打开匹配域名链接会自动传送到容器内打开并去重（逗号分隔）</div>
+            </div>
+            <div class="inline-save-row">
+              <input id="set-catch-domains" type="text" placeholder="留空表示仅手动吸入，例如：feishu.cn" />
+              <button id="btn-save-domains" class="btn-outline btn-sm">保存规则</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <div class="setting-group-title">低负载内存治理、搜索与启动行为</div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">最大同时保活页面数（LRU + 强制 GC 休眠）</div>
+              <div class="setting-desc">超出上限时先卸载 about:blank 释放重型 BI 渲染内存，再销毁 DOM（钉住页豁免）</div>
+            </div>
+            <select id="set-alive-limit" class="setting-select">
+              <option value="2">最多 2 页（极致省内存）</option>
+              <option value="4">最多 4 页（推荐）</option>
+              <option value="6">最多 6 页</option>
+              <option value="8">最多 8 页</option>
+              <option value="0">不限制</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">后台闲置自动休眠时长</div>
+              <div class="setting-desc">切走超过此时长的后台看板自动销毁进程释放内存</div>
+            </div>
+            <select id="set-idle-sleep" class="setting-select">
+              <option value="0">关闭超时休眠</option>
+              <option value="5">5 分钟</option>
+              <option value="10">10 分钟（推荐）</option>
+              <option value="20">20 分钟</option>
+              <option value="30">30 分钟</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">万能地址栏默认搜索引擎</div>
+              <div class="setting-desc">点击顶栏 + 或按 Alt+N / Ctrl+L 输入关键词时的默认搜索引擎</div>
+            </div>
+            <select id="set-search-engine" class="setting-select">
+              <option value="bing">Bing 必应</option>
+              <option value="google">Google</option>
+              <option value="baidu">百度</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">启动 Chrome 时自动在记忆位置恢复容器</div>
+              <div class="setting-desc">记住上次扩展屏坐标，重启仅加载当前可见窗格，其余 0 内存待命</div>
+            </div>
+            <label class="switch"><input id="set-auto-launch" type="checkbox" /><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">iframe 子窗格嵌入解锁规则（DNR）</div>
+              <div class="setting-desc">移除子窗格 X-Frame-Options / CSP 限制，确保 BI 与云文档正常加载</div>
+            </div>
+            <label class="switch"><input id="set-unblock-rules" type="checkbox" checked /><span class="slider"></span></label>
+          </div>
+        </div>
+
+        <div class="setting-footer-tools">
+          <button id="btn-toggle-theme" class="btn-outline btn-sm">切换浅色 / 暗炭主题</button>
+          <div class="modal-actions">
+            <button id="btn-export-json" class="btn-outline btn-sm">导出配置 JSON</button>
+            <button id="btn-import-json" class="btn-outline btn-sm">导入配置 JSON</button>
+          </div>
+          <input id="import-file-input" type="file" accept="application/json" hidden />
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：新建 / 编辑工作空间 -->
   <div id="workspace-modal" class="modal-backdrop hidden">
     <div class="modal-card modal-sm">
       <div class="modal-header">
-        <h3 id="ws-modal-title">新建容器空间</h3>
-        <button class="bar-icon-btn modal-close" data-close="workspace-modal">✕</button>
+        <h3 id="ws-modal-title">新建工作空间</h3>
+        <button class="icon-tool-btn modal-close" data-close="workspace-modal" aria-label="关闭"></button>
       </div>
       <form id="workspace-form">
         <div class="modal-body">
-          <label class="field-label">容器名称</label>
+          <label class="field-label" for="ws-name-input">空间名称</label>
           <input id="ws-name-input" type="text" placeholder="例如：核心指标大盘、月度复盘" required maxlength="24" />
-          <label class="field-label" style="margin-top: 12px;">图标</label>
+          <label class="field-label" style="margin-top: 14px;">矢量图标</label>
           <div id="ws-icon-picker" class="icon-picker"></div>
         </div>
         <div class="modal-footer">
-          <span class="hint-text">右键顶部容器胶囊可重命名或删除</span>
+          <span class="hint-text">在左上角空间下拉菜单可随时管理空间</span>
           <div class="modal-actions">
-            <button type="button" class="btn-secondary modal-close" data-close="workspace-modal">取消</button>
-            <button type="submit" class="btn-primary">保存</button>
+            <button type="button" class="btn-outline modal-close" data-close="workspace-modal">取消</button>
+            <button type="submit" class="btn-solid">保存</button>
           </div>
         </div>
       </form>
     </div>
   </div>
 
-  <!-- 弹窗：使用指南与快捷键 -->
-  <div id="help-modal" class="modal-backdrop hidden">
-    <div class="modal-card modal-sm">
-      <div class="modal-header">
-        <h3>PaneBox 工程级操作指南</h3>
-        <button class="bar-icon-btn modal-close" data-close="help-modal">✕</button>
-      </div>
-      <div class="modal-body help-body">
-        <ul>
-          <li><strong>无地址栏纯净窗口 + 保留任务栏</strong>：点击顶栏「🪟 隐藏地址栏」即切换为最大化纯净独立窗口，彻底去除地址栏与书签栏，同时完整保留 Windows 底部任务栏；之后点「🌐 主浏览器」可一键切回原浏览器</li>
-          <li><strong>Alt + K</strong>：极速命令面板——秒搜任意容器页面、直接搜索并一键吸入外部浏览器标签页、执行快捷指令</li>
-          <li><strong>五区拖拽分屏</strong>：将顶部任意页面标签拖到下方窗格的左/右/上/下边缘，出现蓝色预览区松手即可自动分裂</li>
-          <li><strong>标签快捷操作</strong>：支持直接拖拽排序、<strong>双击原地改名</strong>、<strong>鼠标中键快速休眠</strong>、右键设置定时刷新与 📌 钉住保活</li>
-          <li><strong>智能内存治理</strong>：默认最多同时保活 6 个看板页，超出后自动休眠最久未用的后台页，可在「⋯」中自由调整上限或一键休眠全部后台页</li>
-          <li><strong>Alt + H / Alt + N</strong>：自动隐藏顶栏 / 快速粘贴打开新网址</li>
-        </ul>
-      </div>
-      <div class="modal-footer">
-        <span></span>
-        <button class="btn-primary modal-close" data-close="help-modal">知道了</button>
-      </div>
-    </div>
-  </div>
-
-  <div id="toast" class="toast hidden"></div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <script type="module" src="main.js"></script>
 </body>

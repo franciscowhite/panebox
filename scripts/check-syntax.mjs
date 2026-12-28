@@ -34,7 +34,10 @@ const requiredPaths = [
   ...(manifest.declarative_net_request?.rule_resources || []).map((r) => r.path),
   'src/workspace/workspace.html',
   'src/workspace/styles/workspace.css',
-  'src/workspace/main.js'
+  'src/workspace/main.js',
+  'src/workspace/omnibox.js',
+  'src/workspace/start-page.js',
+  'src/content/frame-interceptor-main.js'
 ].filter(Boolean);
 
 for (const rel of requiredPaths) {
