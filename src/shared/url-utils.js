@@ -144,6 +144,30 @@ function normalizeResourcePath(pathStr) {
 
 export const AUTH_URL_RE = /(oauth|sso|login|signin|sign-in|passport|authorize|wechat\.com|alipay\.com|account\.|auth\.)/i;
 
+const DOWNLOAD_EXT_RE = /\.(csv|xlsx|xls|xlsm|zip|tar|gz|tgz|rar|7z|pdf|docx|doc|pptx|ppt|txt|sql|parquet|orc|avro|dmg|exe|msi|apk|deb|rpm|png|jpg|jpeg|webp|gif|svg|mp4|mp3|wav)$/i;
+const DOWNLOAD_HOST_RE = /(\.oss-[a-z0-9-]+\.aliyuncs\.com|\.s3[.-][a-z0-9-]*\.amazonaws\.com|\.cos\.[a-z0-9-]+\.myqcloud\.com|\.obs\.[a-z0-9-]+\.myhuaweicloud\.com|\.tos-[a-z0-9-]+\.volces\.com|upload-and-download)/i;
+const DOWNLOAD_PATH_RE = /(\/download(?:\/|$)|\/export(?:\/|$)|\/file\/download|\/attachment(?:\/|$)|\/export[_-]?file|\/download[_-]?file)/i;
+const DOWNLOAD_QUERY_RE = /(response-content-disposition=attachment|content-disposition=attachment|ossaccesskeyid=|x-amz-signature=|q-signature=|(&|\?)download=(1|true)|(&|\?)export=(1|true)|(&|\?)attachment=)/i;
+
+/**
+ * 判断 URL 是否为文件下载 / 报表导出 / 对象存储签名直链（如阿里云 DataWorks OSS 导出、CSV/Excel/ZIP 下载）
+ * 这类链接必须直接放行给浏览器原生下载，绝不能拦截收编为容器子页！
+ */
+export function isDownloadUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  try {
+    const u = new URL(url);
+    const full = u.href;
+    if (DOWNLOAD_QUERY_RE.test(full)) return true;
+    if (DOWNLOAD_HOST_RE.test(u.hostname)) return true;
+    if (DOWNLOAD_EXT_RE.test(u.pathname)) return true;
+    if (DOWNLOAD_PATH_RE.test(u.pathname)) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 判断 URL 是否为登录/鉴权/SSO 跳转（鉴权页绝不拆分为子页）
  */

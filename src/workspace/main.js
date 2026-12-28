@@ -24,6 +24,7 @@ import {
   extractResourceIdentity,
   extractStrongUniqueId,
   isAuthUrl,
+  isDownloadUrl,
   isGenericPageTitle,
   cleanPageTitle,
   buildSearchUrl
@@ -2317,7 +2318,8 @@ function bindEvents() {
     }
 
     if (data.type === 'OPEN_CHILD' && data.url) {
-      if (!state.interceptChildLinks) {
+      // 文件下载 / OSS 签名导出直链一律交给浏览器原生下载，绝不拦截成子页！
+      if (!state.interceptChildLinks || isDownloadUrl(data.url)) {
         chrome.runtime.sendMessage({ type: 'OPEN_EXTERNAL_BYPASS', url: data.url });
         return;
       }
@@ -2395,6 +2397,7 @@ function bindEvents() {
         && state.autoSplitSpaNav
         && canAutoSplit
         && !isAuthUrl(data.url)
+        && !isDownloadUrl(data.url)
         && !iframeManager.isInSplitCooldown(src.pageId)
         && extractResourceIdentity(data.url) !== extractResourceIdentity(found.page.url)
       ) {
@@ -2433,6 +2436,7 @@ function bindEvents() {
         && state.autoSplitSpaNav
         && canAutoSplit
         && !isAuthUrl(data.url)
+        && !isDownloadUrl(data.url)
         && !iframeManager.isInSplitCooldown(src.pageId)
         && extractResourceIdentity(data.url) !== extractResourceIdentity(found.page.url)
       ) {

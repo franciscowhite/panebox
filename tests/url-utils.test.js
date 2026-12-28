@@ -8,6 +8,7 @@ import {
   escapeHtml,
   extractResourceIdentity,
   isAuthUrl,
+  isDownloadUrl,
   isGenericPageTitle,
   isResourceIdSegment,
   cleanPageTitle,
@@ -111,10 +112,20 @@ test('extractResourceIdentity 区分同页切 Tab 与跨数据集/跨模块跳�
   assert.equal(isGenericPageTitle('在线服务总结_v2'), false);
 });
 
-test('isAuthUrl 准确识别登录与 SSO 鉴权链接', () => {
+test('isAuthUrl 与 isDownloadUrl 准确放行登录与文件导出下载直链', () => {
   assert.equal(isAuthUrl('https://sso.shuiditech.com/next/login?appId=1'), true);
   assert.equal(isAuthUrl('https://accounts.example.com/oauth/authorize'), true);
   assert.equal(isAuthUrl('https://kongming.shuiditech.com/data-source/abc/overview'), false);
+
+  // 阿里云 DataWorks / OSS 签名下载、S3 导出、文件后缀与下载接口应 100% 放行原生下载
+  assert.equal(isDownloadUrl('https://dataworks-upload-and-download-cn-beijing.oss-cn-beijing.aliyuncs.com/result.csv?Expires=1766914911&OSSAccessKeyId=abc&Signature=xyz'), true);
+  assert.equal(isDownloadUrl('https://bucket.s3.ap-east-1.amazonaws.com/export?X-Amz-Signature=123'), true);
+  assert.equal(isDownloadUrl('https://bi.example.com/api/v1/report/download?id=99'), true);
+  assert.equal(isDownloadUrl('https://cdn.example.com/files/report-2026.xlsx'), true);
+  // 正常 BI 看板、数据集、ETL 页面绝不误判为下载链接
+  assert.equal(isDownloadUrl('https://kongming.shuiditech.com/page/b8841713cbde4aa8a81016fc'), false);
+  assert.equal(isDownloadUrl('https://kongming.shuiditech.com/data-source/fe4f496bcf2c144189880c87/details/overview'), false);
+  assert.equal(isDownloadUrl('https://kongming.shuiditech.com/card/s8ab829e318574905b1609c0/edit?pgId=123'), false);
 });
 
 test('cleanPageTitle 与 buildSearchUrl 清洗冗长统计尾巴并正确构建搜索链接', () => {

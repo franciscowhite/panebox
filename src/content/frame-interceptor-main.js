@@ -23,6 +23,29 @@
 
   const BRIDGE_TAG = 'PANEBOX_FRAME_BRIDGE_V2';
   const AUTH_POPUP_RE = /(oauth|sso|login|signin|sign-in|passport|authorize|wechat\.com|alipay\.com|account\.|auth\.)/i;
+  const DOWNLOAD_EXT_RE = /\.(csv|xlsx|xls|xlsm|zip|tar|gz|tgz|rar|7z|pdf|docx|doc|pptx|ppt|txt|sql|parquet|orc|avro|dmg|exe|msi|apk|deb|rpm|png|jpg|jpeg|webp|gif|svg|mp4|mp3|wav)$/i;
+  const DOWNLOAD_HOST_RE = /(\.oss-[a-z0-9-]+\.aliyuncs\.com|\.s3[.-][a-z0-9-]*\.amazonaws\.com|\.cos\.[a-z0-9-]+\.myqcloud\.com|\.obs\.[a-z0-9-]+\.myhuaweicloud\.com|\.tos-[a-z0-9-]+\.volces\.com|upload-and-download)/i;
+  const DOWNLOAD_PATH_RE = /(\/download(?:\/|$)|\/export(?:\/|$)|\/file\/download|\/attachment(?:\/|$)|\/export[_-]?file|\/download[_-]?file)/i;
+  const DOWNLOAD_QUERY_RE = /(response-content-disposition=attachment|content-disposition=attachment|ossaccesskeyid=|x-amz-signature=|q-signature=|(&|\?)download=(1|true)|(&|\?)export=(1|true)|(&|\?)attachment=)/i;
+  const DOWNLOAD_LABEL_RE = /^(点击下载|下载|立即下载|下载文件|下载结果|下载数据|导出|导出数据|导出excel|导出csv|download|export)$/i;
+
+  function isDownloadLink(url, label = '') {
+    if (!url || typeof url !== 'string') return false;
+    try {
+      const u = new URL(url);
+      if (DOWNLOAD_QUERY_RE.test(u.href)) return true;
+      if (DOWNLOAD_HOST_RE.test(u.hostname)) return true;
+      if (DOWNLOAD_EXT_RE.test(u.pathname)) return true;
+      if (DOWNLOAD_PATH_RE.test(u.pathname)) return true;
+      const compact = String(label || '').replace(/\s+/g, '');
+      if (compact && DOWNLOAD_LABEL_RE.test(compact) && (u.origin !== window.location.origin || u.search.length > 0)) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
   const SUB_TAB_SEGMENTS = new Set([
     'overview', 'details', 'detail', 'schema', 'model', 'structure', 'data-structure', 'struct',
     'fields', 'field', 'columns', 'column', 'sample', 'samples', 'rows', 'table',
@@ -208,7 +231,8 @@
     if (anchor.hasAttribute('download')) return;
 
     const absUrl = toAbsHttpUrl(anchor.href || rawHref);
-    if (!absUrl || AUTH_POPUP_RE.test(absUrl)) return;
+    const linkTitle = extractLinkTitle(anchor);
+    if (!absUrl || AUTH_POPUP_RE.test(absUrl) || isDownloadLink(absUrl, linkTitle)) return;
 
     const targetAttr = (anchor.getAttribute('target') || '').toLowerCase();
     const wantsNewTab = forceIntercept
@@ -232,7 +256,7 @@
 
     postToContainer('OPEN_CHILD', {
       url: absUrl,
-      title: extractLinkTitle(anchor)
+      title: linkTitle
     });
   }
 
@@ -252,13 +276,14 @@
       const targetAttr = (this.getAttribute('target') || '').toLowerCase();
       if (!this.hasAttribute('download')) {
         const absUrl = toAbsHttpUrl(this.href || this.getAttribute('href') || '');
-        if (absUrl && !AUTH_POPUP_RE.test(absUrl)) {
+        const linkTitle = extractLinkTitle(this);
+        if (absUrl && !AUTH_POPUP_RE.test(absUrl) && !isDownloadLink(absUrl, linkTitle)) {
           const isBlank = targetAttr === '_blank' || targetAttr === 'blank';
           const isCross = isDirectPaneFrame && autoSplitCrossResource && resourceId(absUrl) !== resourceId(window.location.href);
           if (isBlank || isCross) {
             postToContainer('OPEN_CHILD', {
               url: absUrl,
-              title: extractLinkTitle(this)
+              title: linkTitle
             });
             return;
           }
@@ -282,6 +307,7 @@
         && absUrl
         && autoSplitCrossResource
         && !isLikelyAuthPopup(absUrl, features)
+        && !isDownloadLink(absUrl, lastClickedLabel)
         && resourceId(absUrl) !== resourceId(window.location.href)
       ) {
         postToContainer('OPEN_CHILD', { url: absUrl, title: lastClickedLabel || '' });
@@ -295,7 +321,9 @@
     }
 
     if (absUrl) {
-      if (isLikelyAuthPopup(absUrl, features)) return nativeOpen(url, target, features);
+      if (isLikelyAuthPopup(absUrl, features) || isDownloadLink(absUrl, lastClickedLabel)) {
+        return nativeOpen(url, target, features);
+      }
       postToContainer('OPEN_CHILD', { url: absUrl, title: lastClickedLabel || '' });
       return null;
     }
@@ -306,7 +334,12 @@
       }
       const dispatchDeferred = (nextUrl) => {
         const resolved = toAbsHttpUrl(nextUrl);
-        if (resolved) postToContainer('OPEN_CHILD', { url: resolved, title: lastClickedLabel || '' });
+        if (!resolved) return;
+        if (isDownloadLink(resolved, lastClickedLabel)) {
+          nativeOpen(resolved, '_blank');
+          return;
+        }
+        postToContainer('OPEN_CHILD', { url: resolved, title: lastClickedLabel || '' });
       };
       const fakeLocation = {
         get href() { return ''; },

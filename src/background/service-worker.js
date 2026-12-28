@@ -16,7 +16,7 @@ import {
   matchesAutoCatchDomain
 } from '../shared/state-schema.js';
 import { findPane } from '../shared/layout-tree.js';
-import { isAbsorbableUrl } from '../shared/url-utils.js';
+import { isAbsorbableUrl, isDownloadUrl } from '../shared/url-utils.js';
 
 // 等待 window.open('') 异步赋值真实 URL 的待拦截标签表
 const pendingInterceptedTabs = new Map(); // tabId -> { createdAt }
@@ -219,7 +219,7 @@ async function handleAbsorbTabs(items, options = {}) {
  */
 async function interceptChildTab(tabId, url, title = '', favIconUrl = '') {
   const selfPrefix = chrome.runtime.getURL('');
-  if (!isAbsorbableUrl(url, selfPrefix) || isBypassedUrl(url)) return;
+  if (!isAbsorbableUrl(url, selfPrefix) || isBypassedUrl(url) || isDownloadUrl(url)) return;
   if (interceptingTabIds.has(tabId)) return;
   interceptingTabIds.add(tabId);
 
