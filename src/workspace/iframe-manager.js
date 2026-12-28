@@ -229,6 +229,7 @@ export class IframeManager {
       if (entry.pageId === pageId) {
         hit = true;
         entry.liveUrl = entry.url;
+        entry.ownUrlLandedAt = 0;
         this._setEntryLoading(entry, true, entry.liveTitle, entry.url);
         this.loadingIds.add(pageId);
         entry.iframe.src = entry.url;
@@ -303,6 +304,25 @@ export class IframeManager {
   isInSplitCooldown(pageId) {
     const until = this.splitCooldownUntil.get(pageId) || 0;
     return Date.now() < until;
+  }
+
+  markLandedOnOwnUrl(pageId) {
+    const now = Date.now();
+    for (const entry of this.pool.values()) {
+      if (entry.pageId === pageId && !entry.ownUrlLandedAt) {
+        entry.ownUrlLandedAt = now;
+      }
+    }
+  }
+
+  hasLandedOnOwnUrl(pageId, minStableMs = 800) {
+    const now = Date.now();
+    for (const entry of this.pool.values()) {
+      if (entry.pageId === pageId && entry.ownUrlLandedAt && now - entry.ownUrlLandedAt >= minStableMs) {
+        return true;
+      }
+    }
+    return false;
   }
 
   syncEntryCanonicalUrl(pageId, canonicalUrl) {
@@ -426,6 +446,7 @@ export class IframeManager {
       lastRect: null,
       loading: true,
       settledAt: 0,
+      ownUrlLandedAt: 0,
       veilTimer: null
     };
 
@@ -491,6 +512,7 @@ export class IframeManager {
           existing.url = page.url;
           existing.liveUrl = page.url;
           existing.settledAt = 0;
+          existing.ownUrlLandedAt = 0;
           this._setEntryLoading(existing, true, page.title, page.url);
           this.loadingIds.add(page.id);
           existing.iframe.src = page.url;

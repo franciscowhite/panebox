@@ -82,10 +82,7 @@ export function migrateAndSanitizeState(raw) {
     const name = String(wsRaw.name || '未命名空间').trim().slice(0, 24) || '未命名空间';
     const icon = normalizeWorkspaceIcon(wsRaw.icon);
 
-    const pages = [];
-    const seenKeys = new Map(); // dedupKey -> kept pageId
-    const seenSemanticKeys = new Map(); // parentId|origin|cleanTitle -> kept pageId（合并同父看板下因中转/不同路径入口导致的重复同名数据集）
-    const idRedirect = new Map(); // removed dup pageId -> kept pageId
+    const rawPages = [];
     const validPageIds = new Set();
 
     if (Array.isArray(wsRaw.pages)) {
@@ -96,25 +93,8 @@ export function migrateAndSanitizeState(raw) {
         const rawId = typeof pRaw.id === 'string' && pRaw.id ? pRaw.id : uid('pg');
         const cleanedTitle = cleanPageTitle(pRaw.title, getHostname(url));
         const parentId = typeof pRaw.parentPageId === 'string' && pRaw.parentPageId ? pRaw.parentPageId : null;
-        const key = dedupKey(url);
-        const semKey = (parentId && !isGenericPageTitle(cleanedTitle) && cleanedTitle !== getHostname(url))
-          ? `${parentId}|${getHostname(url).toLowerCase()}|${cleanedTitle.toLowerCase()}`
-          : '';
 
-        if (seenKeys.has(key)) {
-          idRedirect.set(rawId, seenKeys.get(key));
-          continue;
-        }
-        if (semKey && seenSemanticKeys.has(semKey)) {
-          idRedirect.set(rawId, seenSemanticKeys.get(semKey));
-          continue;
-        }
-
-        seenKeys.set(key, rawId);
-        if (semKey) seenSemanticKeys.set(semKey, rawId);
-
-        validPageIds.add(rawId);
-        pages.push({
+        rawPages.push({
           id: rawId,
           title: cleanedTitle,
           url,
@@ -129,6 +109,75 @@ export function migrateAndSanitizeState(raw) {
       }
     }
 
+    // 先做防环与有效父级归一，算出每个节点所属的 L1 根看板，再按「顶级主标签之间 / 同根看板子树内」精准去重
+    // 这样：同一看板树内永不重复；不同看板钻取到同一公共数据源时，各自保留独立子集不被互相吞并！
+    const rawById = new Map(rawPages.map((p) => [p.id, p]));
+    for (const p of rawPages) {
+      if (!p.parentPageId || p.parentPageId === p.id || !rawById.has(p.parentPageId)) {
+        p.parentPageId = null;
+        continue;
+      }
+      const seen = new Set([p.id]);
+      let ancestor = rawById.get(p.parentPageId);
+      let depth = 1;
+      let broken = false;
+      while (ancestor) {
+        if (seen.has(ancestor.id)) {
+          broken = true;
+          break;
+        }
+        seen.add(ancestor.id);
+        if (!ancestor.parentPageId || !rawById.has(ancestor.parentPageId)) break;
+        ancestor = rawById.get(ancestor.parentPageId);
+        depth += 1;
+        if (depth >= 4) {
+          p.parentPageId = ancestor.id;
+          break;
+        }
+      }
+      if (broken) p.parentPageId = null;
+    }
+
+    const getRawRootId = (pageId) => {
+      const visited = new Set([pageId]);
+      let cur = rawById.get(pageId);
+      let rootId = pageId;
+      while (cur?.parentPageId && rawById.has(cur.parentPageId) && !visited.has(cur.parentPageId)) {
+        visited.add(cur.parentPageId);
+        rootId = cur.parentPageId;
+        cur = rawById.get(cur.parentPageId);
+      }
+      return rootId;
+    };
+
+    const pages = [];
+    const seenKeys = new Map(); // scopeKey -> kept pageId
+    const seenSemanticKeys = new Map(); // rootId|host|title -> kept pageId
+    const idRedirect = new Map(); // removed dup pageId -> kept pageId
+
+    for (const p of rawPages) {
+      const rootId = p.parentPageId ? getRawRootId(p.id) : null;
+      const scope = rootId ? `tree:${rootId}` : 'top';
+      const urlScopeKey = `${scope}|${dedupKey(p.url)}`;
+      const semKey = (rootId && !isGenericPageTitle(p.title) && p.title !== getHostname(p.url))
+        ? `${rootId}|${getHostname(p.url).toLowerCase()}|${p.title.toLowerCase()}`
+        : '';
+
+      if (seenKeys.has(urlScopeKey)) {
+        idRedirect.set(p.id, seenKeys.get(urlScopeKey));
+        continue;
+      }
+      if (semKey && seenSemanticKeys.has(semKey)) {
+        idRedirect.set(p.id, seenSemanticKeys.get(semKey));
+        continue;
+      }
+
+      seenKeys.set(urlScopeKey, p.id);
+      if (semKey) seenSemanticKeys.set(semKey, p.id);
+      validPageIds.add(p.id);
+      pages.push(p);
+    }
+
     // 重映射被去重合并的 parentPageId 与 layout 节点，防止出现空窗格或孤儿引用
     const remapId = (id) => (id && idRedirect.has(id) ? idRedirect.get(id) : id);
     const remapLayout = (node) => {
@@ -138,56 +187,12 @@ export function migrateAndSanitizeState(raw) {
       return node;
     };
 
-    // 防环与最大深度校验：支持多层真实血缘树（看板 L1 -> 数据源 L2 -> 上游数据集/ETL L3 -> L4）
     const pageById = new Map(pages.map((p) => [p.id, p]));
-    const getRootAncestorId = (pageId) => {
-      const visited = new Set([pageId]);
-      let cur = pageById.get(pageId);
-      let rootId = pageId;
-      while (cur?.parentPageId && pageById.has(cur.parentPageId) && !visited.has(cur.parentPageId)) {
-        visited.add(cur.parentPageId);
-        rootId = cur.parentPageId;
-        cur = pageById.get(cur.parentPageId);
-      }
-      return rootId;
-    };
-
     for (const p of pages) {
       p.parentPageId = remapId(p.parentPageId);
       if (!p.parentPageId || p.parentPageId === p.id || !pageById.has(p.parentPageId)) {
         p.parentPageId = null;
-        continue;
       }
-      // 检测环路或超过 4 层深度，防止异常数据死循环
-      const seen = new Set([p.id]);
-      let ancestor = pageById.get(p.parentPageId);
-      let depth = 1;
-      let broken = false;
-      while (ancestor) {
-        if (seen.has(ancestor.id)) {
-          broken = true;
-          break;
-        }
-        seen.add(ancestor.id);
-        if (!ancestor.parentPageId || !pageById.has(ancestor.parentPageId)) break;
-        ancestor = pageById.get(ancestor.parentPageId);
-        depth += 1;
-        if (depth >= 4) {
-          // 超过 4 层则自动挂到最近安全父级
-          p.parentPageId = ancestor.id;
-          break;
-        }
-      }
-      if (broken) p.parentPageId = null;
-    }
-
-    // 额外保证同一根看板子树下不会因跨层别名出现同名同源重复页（按根祖先归一去重）
-    const subtreeSeen = new Map();
-    for (const p of pages) {
-      if (!p.parentPageId || isGenericPageTitle(p.title) || p.title === getHostname(p.url)) continue;
-      const rootId = getRootAncestorId(p.id);
-      const subKey = `${rootId}|${getHostname(p.url).toLowerCase()}|${p.title.toLowerCase()}`;
-      if (!subtreeSeen.has(subKey)) subtreeSeen.set(subKey, p.id);
     }
 
     const layout = sanitizeLayout(remapLayout(wsRaw.layout), validPageIds);
@@ -422,28 +427,39 @@ export function absorbPagesIntoState(currentState, items, options = {}) {
     const cleanIncomingTitle = cleanPageTitle(item.title, getHostname(url));
     const hostLower = getHostname(url).toLowerCase();
 
-    // 1. 先按资源级 dedupKey 在当前容器去重
-    let existing = targetWs.pages.find((p) => dedupKey(p.url) === key);
+    let existing = null;
 
-    // 1b. 同根看板子树下 + 同源 + 同真实非通用标题语义去重（彻底防止同一数据集通过中转入口与直链入口各开一次）
-    if (!existing && rootAncestorId && !isGenericPageTitle(cleanIncomingTitle) && cleanIncomingTitle !== getHostname(url)) {
-      const targetTitleLower = cleanIncomingTitle.toLowerCase();
+    if (resolvedParentId && rootAncestorId) {
+      // 钻取拆分子页模式：严格限定在「同一根看板子树内」去重（含根看板自身）
+      // 避免 A 看板点公共数据源时，被旁边已存在的独立主标签吞并跳走而无法在 A 看板下拆分子集！
       existing = targetWs.pages.find((p) => (
-        p.parentPageId
-        && getRootOf(targetWs.pages, p.id) === rootAncestorId
-        && getHostname(p.url).toLowerCase() === hostLower
-        && cleanPageTitle(p.title, '').toLowerCase() === targetTitleLower
+        getRootOf(targetWs.pages, p.id) === rootAncestorId
+        && dedupKey(p.url) === key
       ));
-    }
 
-    // 2. 若开启跨容器去重，检查其他容器是否已经开过同一个页面
-    if (!existing && dedupAcrossWorkspaces) {
-      for (const ws of state.workspaces) {
-        const hit = ws.pages.find((p) => dedupKey(p.url) === key);
-        if (hit) {
-          existing = hit;
-          finalWs = ws;
-          break;
+      // 同根看板子树下 + 同源 + 同真实非通用标题语义去重（防同一数据集经中转入口与直链各开一次）
+      if (!existing && !isGenericPageTitle(cleanIncomingTitle) && cleanIncomingTitle !== getHostname(url)) {
+        const targetTitleLower = cleanIncomingTitle.toLowerCase();
+        existing = targetWs.pages.find((p) => (
+          p.parentPageId
+          && getRootOf(targetWs.pages, p.id) === rootAncestorId
+          && getHostname(p.url).toLowerCase() === hostLower
+          && cleanPageTitle(p.title, '').toLowerCase() === targetTitleLower
+        ));
+      }
+    } else {
+      // 独立主标签模式（手动输入 / 吸入外部标签）：跨容器全局去重
+      existing = targetWs.pages.find((p) => !p.parentPageId && dedupKey(p.url) === key)
+        || targetWs.pages.find((p) => dedupKey(p.url) === key);
+
+      if (!existing && dedupAcrossWorkspaces) {
+        for (const ws of state.workspaces) {
+          const hit = ws.pages.find((p) => dedupKey(p.url) === key);
+          if (hit) {
+            existing = hit;
+            finalWs = ws;
+            break;
+          }
         }
       }
     }

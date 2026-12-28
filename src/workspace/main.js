@@ -181,6 +181,22 @@ function getToolbarActionDescriptor(actionId) {
         active: isStartPageVisible,
         onClick: () => (isStartPageVisible ? leaveStartPage() : enterStartPage())
       };
+    case 'copy-url':
+      return {
+        id: 'copy-url',
+        iconName: 'copy',
+        label: '复制当前页面链接',
+        title: '复制当前正在浏览页面的实时链接',
+        onClick: () => {
+          const activePane = ws ? (findPane(ws.layout, ws.activePaneId) || findPane(ws.layout, null)) : null;
+          const page = activePane?.pageId ? ws.pages.find((p) => p.id === activePane.pageId) : null;
+          if (!page || isStartPageVisible) {
+            showToast('当前未打开网页');
+            return;
+          }
+          copyPageLink(page);
+        }
+      };
     case 'palette':
       return {
         id: 'palette',
@@ -451,7 +467,7 @@ function openMoreMenu() {
   const items = [];
 
   const groups = [
-    ['home', 'palette', 'absorb', 'split-h', 'split-v'],
+    ['home', 'copy-url', 'palette', 'absorb', 'split-h', 'split-v'],
     ['clean-temp', 'sleep-bg', 'archive'],
     ['auto-hide', 'theme', 'fullscreen']
   ];
@@ -692,7 +708,8 @@ function renderPageStrip() {
         return;
       }
       if (e.target.closest('.child-count-btn')) return;
-      openPageInWorkspace(ws.id, page.id, null, { restoreIfDrifted: true });
+      // 单击顶栏标签永远保持零刷新平滑切换，不强行重置当前浏览位置
+      openPageInWorkspace(ws.id, page.id);
     });
 
     tab.addEventListener('dblclick', (e) => {
@@ -750,7 +767,7 @@ function renderPageStrip() {
           if (isCurrent) {
             openChildrenPopover(childTab, ws, page, descendants, visiblePageIds);
           } else {
-            openPageInWorkspace(ws.id, crumb.id, null, { restoreIfDrifted: true });
+            openPageInWorkspace(ws.id, crumb.id);
           }
         });
 
@@ -844,7 +861,7 @@ function openChildrenPopover(anchorEl, ws, parentPage, descendants, visiblePageI
   rootRow.addEventListener('click', (e) => {
     if (e.target.closest('button')) return;
     closeFloatingMenus();
-    openPageInWorkspace(ws.id, parentPage.id, null, { restoreIfDrifted: true });
+    openPageInWorkspace(ws.id, parentPage.id);
   });
   rootRow.querySelector('.js-root-reset').addEventListener('click', (e) => {
     e.stopPropagation();
@@ -878,7 +895,7 @@ function openChildrenPopover(anchorEl, ws, parentPage, descendants, visiblePageI
     row.addEventListener('click', (e) => {
       if (e.target.closest('button')) return;
       closeFloatingMenus();
-      openPageInWorkspace(ws.id, child.id, null, { restoreIfDrifted: true });
+      openPageInWorkspace(ws.id, child.id);
     });
     row.querySelector('.js-child-split').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -910,9 +927,90 @@ function openChildrenPopover(anchorEl, ws, parentPage, descendants, visiblePageI
   appEl.classList.add('bar-pinned-open');
 }
 
+async function copyPageLink(page) {
+  if (!page) return;
+  const live = iframeManager.getLiveNav(page.id);
+  const url = live?.url || page.url;
+  try {
+    await navigator.clipboard.writeText(url);
+    showToast('已复制当前页面链接');
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = url;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      showToast('已复制当前页面链接');
+    } catch {
+      prompt('请按 Ctrl+C 复制页面链接：', url);
+    } finally {
+      ta.remove();
+    }
+  }
+}
+
+/**
+ * 将当前 iframe 正在浏览的实时页面设为该标签的新主页（零刷新同步 URL 与标题）
+ */
+function promoteLivePageToHome(wsId, pageId) {
+  const found = store.findPageById(pageId);
+  if (!found) return;
+  const live = iframeManager.getLiveNav(pageId);
+  const nextUrl = normalizeUrl(live?.url || '');
+  if (!nextUrl) {
+    showToast('当前页面已在主页，无需更新');
+    return;
+  }
+
+  const nextTitle = cleanPageTitle(live?.title || '', '');
+  iframeManager.syncEntryCanonicalUrl(pageId, nextUrl);
+  iframeManager.markLandedOnOwnUrl(pageId);
+
+  store.update((draft) => {
+    const target = draft.workspaces.find((w) => w.id === wsId)?.pages.find((p) => p.id === pageId);
+    if (!target) return;
+    target.url = nextUrl;
+    if (nextTitle && !isGenericPageTitle(nextTitle)) {
+      target.title = nextTitle;
+    }
+  }, { reason: 'tabs-only', immediate: true });
+
+  refreshNavDriftUI();
+  showToast(`已将「${nextTitle || getHostname(nextUrl)}」设为本标签新主页`);
+}
+
 function openPageContextMenu(x, y, ws, page) {
   const isSleeping = iframeManager.isSleeping(page.id);
-  openContextMenu(x, y, [
+  const live = iframeManager.getLiveNav(page.id);
+  const isDrifted = Boolean(live?.url && extractResourceIdentity(live.url) !== extractResourceIdentity(page.url));
+
+  const items = [
+    { iconName: 'copy', label: '复制当前页面链接', onClick: () => copyPageLink(page) }
+  ];
+
+  if (isDrifted) {
+    items.push({
+      iconName: 'check',
+      label: '将当前浏览页设为本标签主页',
+      onClick: () => promoteLivePageToHome(ws.id, page.id)
+    });
+    items.push({
+      iconName: 'git-branch',
+      label: '将当前浏览页拆为子页并保留原页',
+      onClick: () => autoSplitFromSourcePage(page, ws, live.url, live.title || getHostname(live.url), false)
+    });
+    items.push({
+      iconName: 'refresh-cw',
+      label: `回到原主页「${cleanPageTitle(page.title).slice(0, 14)}」`,
+      onClick: () => openPageInWorkspace(ws.id, page.id, null, { forceReload: true })
+    });
+  }
+
+  items.push(
+    { divider: true },
     { iconName: 'columns-2', label: '向右分屏对照', onClick: () => splitActiveWithPage('right', page.id) },
     { iconName: 'rows-2', label: '向下分屏对照', onClick: () => splitActiveWithPage('bottom', page.id) },
     { divider: true },
@@ -953,11 +1051,13 @@ function openPageContextMenu(x, y, ws, page) {
     {
       iconName: 'external-link',
       label: '在普通浏览器标签页打开',
-      onClick: () => chrome.runtime.sendMessage({ type: 'OPEN_EXTERNAL_BYPASS', url: page.url })
+      onClick: () => chrome.runtime.sendMessage({ type: 'OPEN_EXTERNAL_BYPASS', url: live?.url || page.url })
     },
     { divider: true },
     { iconName: 'trash-2', label: '移除此页面', danger: true, onClick: () => deletePage(page.id) }
-  ]);
+  );
+
+  openContextMenu(x, y, items);
 }
 
 function togglePageSleep(page) {
@@ -1390,12 +1490,14 @@ function buildPaneElement(ws, pane, isMaximized) {
   controls.className = 'pane-controls';
 
   if (page) {
+    controls.appendChild(makePaneIconBtn('copy', '复制当前页面链接', () => copyPageLink(page)));
     controls.appendChild(makePaneIconBtn('refresh-cw', '刷新此页面', () => {
       iframeManager.wakePage(page.id);
       iframeManager.reloadPage(page.id);
     }));
     controls.appendChild(makePaneIconBtn('external-link', '在普通浏览器标签页打开', () => {
-      chrome.runtime.sendMessage({ type: 'OPEN_EXTERNAL_BYPASS', url: page.url });
+      const live = iframeManager.getLiveNav(page.id);
+      chrome.runtime.sendMessage({ type: 'OPEN_EXTERNAL_BYPASS', url: live?.url || page.url });
     }));
   }
 
@@ -1983,14 +2085,47 @@ function bindEvents() {
     }
   });
 
-  $('btn-nav-home').addEventListener('click', () => {
+  $('btn-nav-home').addEventListener('click', (e) => {
+    e.stopPropagation();
     const ws = store.getActiveWorkspace();
     const activePane = ws ? (findPane(ws.layout, ws.activePaneId) || findPane(ws.layout, null)) : null;
     const page = activePane?.pageId ? ws.pages.find((p) => p.id === activePane.pageId) : null;
     if (!page) return;
-    iframeManager.reloadPage(page.id);
-    refreshNavDriftUI();
-    showToast(`已返回原看板「${cleanPageTitle(page.title)}」`);
+
+    const live = iframeManager.getLiveNav(page.id);
+    const liveTitle = cleanPageTitle(live?.title || '', getHostname(live?.url || page.url));
+    const rect = $('btn-nav-home').getBoundingClientRect();
+
+    openContextMenu(rect.right - 220, rect.bottom + 6, [
+      {
+        iconName: 'check',
+        label: `设为新主页「${liveTitle.slice(0, 14)}」`,
+        onClick: () => promoteLivePageToHome(ws.id, page.id)
+      },
+      {
+        iconName: 'git-branch',
+        label: '拆为子页并恢复原看板',
+        onClick: () => {
+          if (live?.url) autoSplitFromSourcePage(page, ws, live.url, liveTitle, false);
+        }
+      },
+      {
+        iconName: 'copy',
+        label: '复制当前实时链接',
+        onClick: () => copyPageLink(page)
+      },
+      { divider: true },
+      {
+        iconName: 'refresh-cw',
+        label: `回到原主页「${cleanPageTitle(page.title).slice(0, 14)}」`,
+        onClick: () => {
+          iframeManager.markSplitCooldown(page.id, 2600);
+          iframeManager.reloadPage(page.id);
+          refreshNavDriftUI();
+          showToast(`已返回原主页「${cleanPageTitle(page.title)}」`);
+        }
+      }
+    ]);
   });
 
   $('btn-more-menu').addEventListener('click', (e) => {
@@ -2003,9 +2138,9 @@ function bindEvents() {
     const data = e.data;
     if (!data || data.__panebox !== 'PANEBOX_FRAME_BRIDGE_V2') return;
 
-    // 仅用户主动触发的新开外链 OPEN_CHILD 允许从嵌套子 iframe 向上归属父看板；
-    // 所有路由变更/加载完成/标题更新/交互事件严格限定为顶层面板 iframe，彻底杜绝内嵌挂件误拆！
-    const allowNested = data.type === 'OPEN_CHILD';
+    // 用户主动新开外链 OPEN_CHILD 及真实点击手势 USER_INTERACTED 允许从嵌套子 iframe（如中国式报表 Pro）向上归属父看板；
+    // 所有路由变更/加载完成/标题更新事件仍严格限定为顶层面板 iframe，彻底杜绝客服机器人等内嵌挂件误拆！
+    const allowNested = data.type === 'OPEN_CHILD' || data.type === 'USER_INTERACTED';
     const src = iframeManager.findSourceByWindow(e.source, { allowNested });
     const state = store.getState();
 
@@ -2077,14 +2212,24 @@ function bindEvents() {
     if (data.type === 'NAV_CHANGED' && src?.pageId && data.url) {
       iframeManager.updateLiveNav(src.pageId, data.url, data.title || '');
       const found = store.findPageById(src.pageId);
+      if (found && extractResourceIdentity(data.url) === extractResourceIdentity(found.page.url)) {
+        iframeManager.markLandedOnOwnUrl(src.pageId);
+        refreshNavDriftUI();
+        return;
+      }
+
       const recentInteract = iframeManager.getRecentInteraction(src.pageId, 12000);
       const isReplace = data.method === 'replace';
-      const hasUserTrigger = !isReplace && Boolean(data.userInitiated || recentInteract);
+      const hasRecentReplaceClick = isReplace && Boolean(iframeManager.getRecentInteraction(src.pageId, 4000));
+      const hasUserTrigger = (!isReplace && Boolean(data.userInitiated || recentInteract)) || hasRecentReplaceClick;
+      const isActiveVisible = iframeManager.getVisiblePageIds().has(src.pageId);
+      // 双通道稳健判定：有明确交互手势，或当前可见页已稳稳落地在自身原始 URL 后发生跨资源跳转（100% 兼容复杂报表/Canvas/子 iframe 弹窗，同时绝不触发中转页自激裂变）
+      const canAutoSplit = hasUserTrigger || (isActiveVisible && iframeManager.hasLandedOnOwnUrl(src.pageId, 800));
 
       if (
         found
         && state.autoSplitSpaNav
-        && hasUserTrigger
+        && canAutoSplit
         && !isAuthUrl(data.url)
         && !iframeManager.isInSplitCooldown(src.pageId)
         && extractResourceIdentity(data.url) !== extractResourceIdentity(found.page.url)
@@ -2094,8 +2239,8 @@ function bindEvents() {
         return;
       }
 
-      // 无用户交互的 SPA 规范化跳转（如 replaceState 补全路径 / 中转链落地）：静默归一化并与已有重复页自动合并
-      if (found && !hasUserTrigger && !isAuthUrl(data.url)) {
+      // 无用户交互且尚未落地在自身原 URL 的规范化跳转（如中转链自动重定向）：静默归一化并与同根看板内已有重复页自动合并
+      if (found && !canAutoSplit && !isAuthUrl(data.url)) {
         reconcileLandedPage(src.pageId, data.url, data.title || '');
       }
       refreshNavDriftUI();
@@ -2107,13 +2252,22 @@ function bindEvents() {
       iframeManager.updateLiveNav(src.pageId, data.url, data.title || '');
       const found = store.findPageById(src.pageId);
 
-      // 兜底处理整页 location.href 跳转（仅限真实用户交互触发）
+      if (found && extractResourceIdentity(data.url) === extractResourceIdentity(found.page.url)) {
+        iframeManager.markLandedOnOwnUrl(src.pageId);
+        upgradeGenericTitleIfNeeded(src.pageId, data.title);
+        refreshNavDriftUI();
+        return;
+      }
+
+      // 兜底处理整页 location.href 跳转（支持交互凭证或已落地自身原 URL 的可见页跨资源跳转）
       const pendingUnload = iframeManager.consumeRecentUnloadClick(src.pageId);
       const recentInteract = iframeManager.getRecentInteraction(src.pageId, 12000);
+      const isActiveVisible = iframeManager.getVisiblePageIds().has(src.pageId);
+      const canAutoSplit = Boolean(pendingUnload || recentInteract || (isActiveVisible && iframeManager.hasLandedOnOwnUrl(src.pageId, 800)));
       if (
         found
         && state.autoSplitSpaNav
-        && (pendingUnload || recentInteract)
+        && canAutoSplit
         && !isAuthUrl(data.url)
         && !iframeManager.isInSplitCooldown(src.pageId)
         && extractResourceIdentity(data.url) !== extractResourceIdentity(found.page.url)
@@ -2133,6 +2287,12 @@ function bindEvents() {
 
     if (data.type === 'TITLE_UPDATED' && src?.pageId && data.title) {
       iframeManager.updateLiveNav(src.pageId, data.url || '', data.title);
+      if (data.url) {
+        const found = store.findPageById(src.pageId);
+        if (found && extractResourceIdentity(data.url) === extractResourceIdentity(found.page.url)) {
+          iframeManager.markLandedOnOwnUrl(src.pageId);
+        }
+      }
       upgradeGenericTitleIfNeeded(src.pageId, data.title);
     }
   });
@@ -2421,9 +2581,15 @@ function reconcileLandedPage(pageId, landedUrl, landedTitle = '') {
 
   const nextKey = dedupKey(normalized);
   const cleanTitle = cleanPageTitle(landedTitle);
+  const { getRootId } = buildLineageTree(workspace.pages);
+  const myRootId = getRootId(pageId);
 
-  // 检查是否命中同空间已存在的另一页（按资源级 dedupKey）
-  const dupTarget = workspace.pages.find((p) => p.id !== pageId && dedupKey(p.url) === nextKey);
+  // 仅在同一根看板子树内检查是否命中已存在的重复页（不误合并其他独立主标签或别的看板的子页）
+  const dupTarget = workspace.pages.find((p) => (
+    p.id !== pageId
+    && getRootId(p.id) === myRootId
+    && dedupKey(p.url) === nextKey
+  ));
   if (dupTarget) {
     mergeDuplicatePageInto(pageId, dupTarget.id, workspace.id, cleanTitle);
     showToast(`已自动合并重复页面「${cleanPageTitle(dupTarget.title)}」`);
@@ -2448,15 +2614,23 @@ function upgradeGenericTitleIfNeeded(pageId, rawTitle) {
   if (!found) return;
   const { page, workspace } = found;
 
-  const shouldUpgrade = page.title === getHostname(page.url) || isGenericPageTitle(page.title);
+  const host = getHostname(page.url);
+  const shouldUpgrade = !page.title
+    || page.title === host
+    || page.title.startsWith(`${host}/`)
+    || isGenericPageTitle(page.title);
+
   if (shouldUpgrade) {
-    // 若升级为真实标题后，发现同父看板下已有同源同名子页（如「水滴」真实标题就是「在线服务总结_v2」），立刻合并去重！
+    // 若升级为真实标题后，发现同一根看板子树内已有同源同名子页（如「水滴」真实标题就是「在线服务总结_v2」），立刻合并去重！
     if (page.parentPageId) {
+      const { getRootId } = buildLineageTree(workspace.pages);
+      const myRootId = getRootId(pageId);
       const hostLower = getHostname(page.url).toLowerCase();
       const titleLower = cleaned.toLowerCase();
       const sameTitleDup = workspace.pages.find((p) => (
         p.id !== pageId
-        && p.parentPageId === page.parentPageId
+        && p.parentPageId
+        && getRootId(p.id) === myRootId
         && getHostname(p.url).toLowerCase() === hostLower
         && cleanPageTitle(p.title, '').toLowerCase() === titleLower
       ));

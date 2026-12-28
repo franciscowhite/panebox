@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "PaneBox — 极简分屏网页容器",
   "short_name": "PaneBox",
-  "version": "2.2.0",
+  "version": "2.2.2",
   "description": "极简分屏网页容器：把常用 BI 看板与办公网页装进清爽独立窗口，支持多层子页自动拆分去重、极速壁纸首页、书签历史搜索、顶栏自定义与自动休眠省内存。",
   "icons": {
     "16": "icons/icon16.png",

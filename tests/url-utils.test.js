@@ -98,6 +98,15 @@ test('extractResourceIdentity 区分同页切 Tab 与跨数据集/跨模块跳�
     extractResourceIdentity('https://kongming.shuiditech.com/data-source/f517cbc8745574101a26e2d6'),
     extractResourceIdentity('https://kongming.shuiditech.com/data-source/f517cbc8745574101a26e2d6/metadata-check')
   );
+  // 抗路径前缀重写：/data-source/<24hex> 与 /data-center/data-source/<24hex>/etl/overview 指向同一高熵资源 ID
+  assert.equal(
+    extractResourceIdentity('https://kongming.shuiditech.com/data-source/fe4f496bcf2c144189880c87/details/overview'),
+    extractResourceIdentity('https://kongming.shuiditech.com/data-center/data-source/fe4f496bcf2c144189880c87/overview/structure')
+  );
+  assert.notEqual(
+    extractResourceIdentity('https://kongming.shuiditech.com/page/b8841713cbde4aa8a81016fc'),
+    extractResourceIdentity('https://kongming.shuiditech.com/data-source/fe4f496bcf2c144189880c87/details/overview')
+  );
   assert.equal(isGenericPageTitle('水滴'), true);
   assert.equal(isGenericPageTitle('在线服务总结_v2'), false);
 });

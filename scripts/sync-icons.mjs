@@ -19,7 +19,7 @@ const ICON_NAMES = [
   'download', 'upload', 'shield-check', 'shield-off', 'keyboard',
   'settings-2', 'git-branch', 'corner-down-right', 'zap', 'activity',
   'panel-top-close', 'panel-top-open', 'pencil', 'power', 'sliders-horizontal',
-  'check', 'sparkles', 'house', 'image', 'arrow-right', 'bookmark'
+  'check', 'sparkles', 'house', 'image', 'arrow-right', 'bookmark', 'copy', 'link'
 ];
 
 const CDN_BASES = [

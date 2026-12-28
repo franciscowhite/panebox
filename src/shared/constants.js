@@ -17,6 +17,7 @@ export const TEMP_ARCHIVE_PRESETS = Object.freeze([0, 12, 24, 72]); // 小时，
 // 顶栏右侧可自定义展示的快捷工具按钮定义（未勾选的自动收纳到右侧「更多」菜单）
 export const TOOLBAR_ACTION_DEFS = Object.freeze([
   { id: 'home', label: '起始首页', icon: 'house', desc: '切换至极速启动首页，随时总览全部看板' },
+  { id: 'copy-url', label: '复制链接', icon: 'copy', desc: '一键复制当前正在浏览的实时页面链接' },
   { id: 'palette', label: '命令面板', icon: 'search', desc: '全局检索页面、归档与外部标签 (Alt+K)' },
   { id: 'split-h', label: '向右分屏', icon: 'columns-2', desc: '左右并排分裂当前窗格' },
   { id: 'split-v', label: '向下分屏', icon: 'rows-2', desc: '上下并排分裂当前窗格' },

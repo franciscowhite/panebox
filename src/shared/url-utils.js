@@ -166,18 +166,44 @@ export function hasPathResourceId(url) {
 }
 
 /**
- * 提取网页核心资源身份（用于判断 SPA 跳转是「同页面切 Tab/改筛选器」还是「真正切到了另一个看板/数据源」）
- * 完整兼容 Path 路由以及任意路径前缀下的 Hash 路由（如 /#/data-source/id、/bi/#/page/id、/index.html#/page/id）
+ * 判断路径段是否为高熵全局唯一 ID（如 16+ 位十六进制/混合串、标准 UUID）
+ * 这类 ID 在同域名下全局唯一，即便站点重定向改变前缀（如 /data-source/<id> -> /data-center/data-source/<id>/overview）仍指向同一资源！
+ */
+export function isStrongUniqueIdSegment(seg) {
+  const s = String(seg || '').trim();
+  if (!s) return false;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return true;
+  if (s.length >= 16 && /\d/.test(s) && /[a-f]/i.test(s) && /^[a-z0-9_-]+$/i.test(s)) return true;
+  return false;
+}
+
+/**
+ * 提取网页核心资源身份（用于判断 SPA 跳转是「同页面切 Tab/改筛选器/前缀重定向」还是「真正切到了另一个看板/数据源」）
+ * 1) 若同域路径或 Hash 中含高熵唯一资源 ID（如观远 24 位 hex / UUID），直接以 `${origin}#id:${id}` 归一，抗任意前后缀重写！
+ * 2) 否则兼容 Path 路由以及任意路径前缀下的 Hash 路由（如 /#/data-source/id、/bi/#/page/id）。
  */
 export function extractResourceIdentity(url) {
   try {
     const u = new URL(url);
     const origin = u.origin.toLowerCase();
-    const cleanPath = u.pathname === '/' ? '' : normalizeResourcePath(u.pathname);
 
-    // 兼容任意 pathname 下的 Hash 路由 SPA（如 https://bi.example.com/bi/#/data-source/abc/overview）
-    if (u.hash && u.hash.startsWith('#/')) {
-      const hashPath = u.hash.slice(1).split('?')[0];
+    // 优先检查路径与 Hash 中的高熵全局唯一 ID（抗 /data-source/<id> <-> /data-center/data-source/<id>/etl/overview 等前缀变化）
+    const hashPath = (u.hash && u.hash.startsWith('#/')) ? u.hash.slice(1).split('?')[0] : '';
+    const allSegs = [
+      ...u.pathname.split('/'),
+      ...(hashPath ? hashPath.split('/') : [])
+    ].map((s) => s.trim()).filter(Boolean);
+
+    let lastStrongId = '';
+    for (const seg of allSegs) {
+      if (isStrongUniqueIdSegment(seg)) lastStrongId = seg.toLowerCase();
+    }
+    if (lastStrongId) {
+      return `${origin}#id:${lastStrongId}`;
+    }
+
+    const cleanPath = u.pathname === '/' ? '' : normalizeResourcePath(u.pathname);
+    if (hashPath) {
       return `${origin}${cleanPath}#${normalizeResourcePath(hashPath)}`;
     }
 

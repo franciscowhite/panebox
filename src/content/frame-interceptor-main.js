@@ -35,6 +35,39 @@
 
   let autoSplitCrossResource = true;
   let lastClickedLabel = '';
+  let lastUserActionAt = 0;
+  let lastInteractReportAt = 0;
+
+  function extractClickedLabel(target) {
+    if (!target || typeof target.closest !== 'function') return '';
+    const item = target.closest('a, button, [role="treeitem"], [role="menuitem"], [role="link"], li, [class*="node"], [class*="item"], [class*="link"], [class*="dataset"], [class*="title"]');
+    const label = cleanLabel(item?.getAttribute?.('title') || item?.innerText || target.innerText || '');
+    return label && label.length <= 48 ? label : '';
+  }
+
+  function recordUserAction(e) {
+    // 严格要求真实用户物理手势，绝不响应脚本合成事件
+    if (e && e.isTrusted === false) return;
+    const now = Date.now();
+    lastUserActionAt = now;
+    const label = extractClickedLabel(e?.target);
+    if (label) lastClickedLabel = label;
+
+    // 无论点击发生在顶层面板 iframe 还是内嵌子 iframe（如中国式报表 Pro 弹窗），均向容器上报真实交互凭证
+    if (now - lastInteractReportAt > 100) {
+      lastInteractReportAt = now;
+      postToContainer('USER_INTERACTED', {
+        clickedTitle: lastClickedLabel,
+        fromUrl: window.location.href
+      });
+    }
+  }
+
+  document.addEventListener('pointerdown', recordUserAction, true);
+  document.addEventListener('click', recordUserAction, true);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') recordUserAction(e);
+  }, true);
 
   function isResourceIdSeg(seg) {
     const s = String(seg || '').trim();
@@ -60,13 +93,33 @@
     return `/${segs.join('/')}`;
   }
 
+  function isStrongUniqueIdSeg(seg) {
+    const s = String(seg || '').trim();
+    if (!s) return false;
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return true;
+    if (s.length >= 16 && /\d/.test(s) && /[a-f]/i.test(s) && /^[a-z0-9_-]+$/i.test(s)) return true;
+    return false;
+  }
+
   function resourceId(url) {
     try {
       const u = new URL(url);
       const origin = u.origin.toLowerCase();
+      const hashPath = (u.hash && u.hash.startsWith('#/')) ? u.hash.slice(1).split('?')[0] : '';
+      const allSegs = [
+        ...u.pathname.split('/'),
+        ...(hashPath ? hashPath.split('/') : [])
+      ].map((s) => s.trim()).filter(Boolean);
+
+      let lastStrongId = '';
+      for (const seg of allSegs) {
+        if (isStrongUniqueIdSeg(seg)) lastStrongId = seg.toLowerCase();
+      }
+      if (lastStrongId) return `${origin}#id:${lastStrongId}`;
+
       const cleanPath = u.pathname === '/' ? '' : normalizeResourcePath(u.pathname);
-      if (u.hash && u.hash.startsWith('#/')) {
-        return `${origin}${cleanPath}#${normalizeResourcePath(u.hash.slice(1).split('?')[0])}`;
+      if (hashPath) {
+        return `${origin}${cleanPath}#${normalizeResourcePath(hashPath)}`;
       }
       return `${origin}${normalizeResourcePath(u.pathname)}`;
     } catch {
@@ -146,7 +199,8 @@
     // 仅直接面板 iframe 才拦截同页跨资源 <a href>；嵌套子 iframe（如客服挂件）只拦截明确的新窗口跳转
     const isCrossResourceLink = isDirectPaneFrame
       && autoSplitCrossResource
-      && (!targetAttr || targetAttr === '_self')
+      && targetAttr !== '_parent'
+      && targetAttr !== '_top'
       && resourceId(absUrl) !== resourceId(window.location.href);
 
     if (!wantsNewTab && !isCrossResourceLink) return;
@@ -251,46 +305,14 @@
     return nativeOpen(url, target, features);
   };
 
-  // 以下路由追踪、交互凭证、标题同步与整页跳转兜底，仅对直接挂载在 PaneBox 下的第一层面板 iframe 生效
+  // 以下路由追踪、标题同步与整页跳转兜底，严格仅对直接挂载在 PaneBox 下的第一层面板 iframe 生效
   // 彻底避免页面内部嵌套的第三方挂件/客服机器人（如 robot.guandata.com）等子 iframe 误触发自动拆分！
   if (!isDirectPaneFrame) return;
 
-  // 5. SPA 路由追踪 + 父容器持久化交互凭证 + 整页跳转（location.href）兜底上报
+  // 5. SPA 路由追踪 + 整页跳转（location.href）兜底上报
   const bootTime = Date.now();
   let lastReportedUrl = window.location.href;
-  let lastUserActionAt = 0;
-  let lastInteractReportAt = 0;
   let ignorePopstateUntil = 0;
-
-  function extractClickedLabel(target) {
-    if (!target || typeof target.closest !== 'function') return '';
-    const item = target.closest('a, button, [role="treeitem"], [role="menuitem"], [role="link"], li, [class*="node"], [class*="item"], [class*="link"], [class*="dataset"], [class*="title"]');
-    const label = cleanLabel(item?.getAttribute?.('title') || item?.innerText || target.innerText || '');
-    return label && label.length <= 48 ? label : '';
-  }
-
-  function recordUserAction(target) {
-    const now = Date.now();
-    lastUserActionAt = now;
-    const label = extractClickedLabel(target);
-    if (label) lastClickedLabel = label;
-
-    // 节流向父容器同步交互凭证（父容器持久化 15 秒，整页刷新/重定向也不会丢失）
-    if (now - lastInteractReportAt > 120) {
-      lastInteractReportAt = now;
-      postToContainer('USER_INTERACTED', {
-        clickedTitle: lastClickedLabel,
-        fromUrl: window.location.href
-      });
-    }
-  }
-
-  document.addEventListener('pointerdown', (e) => recordUserAction(e.target), true);
-  document.addEventListener('click', (e) => recordUserAction(e.target), true);
-
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') recordUserAction(e.target);
-  }, true);
 
   // 若页面因 JS location.href 触发整页跳转，提前上报给父容器以便新页面 NAV_READY 时自动拆分并复位原页
   window.addEventListener('beforeunload', () => {

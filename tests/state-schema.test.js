@@ -221,4 +221,29 @@ test('dedupKey 与 migrateAndSanitizeState 支持同数据集不同子 Tab、来
   ], { workspaceId: 'w1', parentPageId: 'p_main', isTemp: true });
   assert.equal(absorbed.deduplicated, true);
   assert.equal(absorbed.state.workspaces[0].pages.length, 2);
+
+  // 不同主看板钻取到已被其他独立主标签打开的公共数据源时，仍在当前看板下独立拆分子集，不被其他主标签吞并！
+  const withTwoBoards = {
+    workspaces: [
+      {
+        id: 'w1',
+        name: 'BI 看板',
+        pages: [
+          { id: 'top_ds', title: '审核通过率看板数据源', url: 'https://kongming.shuiditech.com/data-source/ds_shared_001/overview' },
+          { id: 'board_b', title: '材审专题看板_业务正式版', url: 'https://kongming.shuiditech.com/page/page_caish_001' }
+        ],
+        activePaneId: 'pane1',
+        layout: { type: 'pane', id: 'pane1', pageId: 'board_b' }
+      }
+    ]
+  };
+  const drillShared = absorbPagesIntoState(withTwoBoards, [
+    { title: '审核通过率看板数据源', url: 'https://kongming.shuiditech.com/data-source/ds_shared_001/overview' }
+  ], { workspaceId: 'w1', parentPageId: 'board_b', isTemp: true });
+  assert.equal(drillShared.deduplicated, false);
+  assert.equal(drillShared.state.workspaces[0].pages.length, 3);
+  assert.equal(drillShared.state.workspaces[0].pages[2].parentPageId, 'board_b');
+  // 清洗也应完整保留不同看板树下的独立子集，不与顶栏独立主标签误合并
+  const afterSanitize = migrateAndSanitizeState(drillShared.state);
+  assert.equal(afterSanitize.workspaces[0].pages.length, 3);
 });
