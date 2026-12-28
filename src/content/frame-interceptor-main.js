@@ -285,7 +285,7 @@
       }
       const dispatchDeferred = (nextUrl) => {
         const resolved = toAbsHttpUrl(nextUrl);
-        if (resolved) postToContainer('OPEN_CHILD', { url: resolved, title: '' });
+        if (resolved) postToContainer('OPEN_CHILD', { url: resolved, title: lastClickedLabel || '' });
       };
       const fakeLocation = {
         get href() { return ''; },

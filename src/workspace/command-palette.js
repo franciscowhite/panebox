@@ -26,6 +26,7 @@ export class CommandPalette {
     });
 
     this.inputEl.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         if (this.filtered.length > 0) {

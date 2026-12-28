@@ -11,7 +11,8 @@ import {
   REFRESH_PRESETS,
   WORKSPACE_ICONS,
   TOOLBAR_ACTION_DEFS,
-  DEFAULT_TOOLBAR_ACTIONS
+  DEFAULT_TOOLBAR_ACTIONS,
+  MAX_ARCHIVED_PAGES
 } from '../shared/constants.js';
 import { icon } from '../shared/icons.js';
 import {
@@ -820,6 +821,8 @@ function openChildrenPopover(anchorEl, ws, parentPage, descendants, visiblePageI
         if (descIds.has(p.id) && !p.pinned) {
           iframeManager.disposePage(p.id);
           targetWs.layout = clearPageFromLayout(targetWs.layout, p.id);
+          const arcKey = dedupKey(p.url);
+          draft.archivedPages = draft.archivedPages.filter((a) => dedupKey(a.url) !== arcKey);
           draft.archivedPages.unshift({
             id: uid('arc'),
             title: cleanPageTitle(p.title, getHostname(p.url)),
@@ -833,6 +836,7 @@ function openChildrenPopover(anchorEl, ws, parentPage, descendants, visiblePageI
           keep.push(p);
         }
       }
+      draft.archivedPages = draft.archivedPages.slice(0, MAX_ARCHIVED_PAGES);
       targetWs.pages = keep;
       const activePane = findPane(targetWs.layout, targetWs.activePaneId);
       if (activePane && !activePane.pageId) {
@@ -905,14 +909,7 @@ function openChildrenPopover(anchorEl, ws, parentPage, descendants, visiblePageI
     row.querySelector('.js-child-promote').addEventListener('click', (e) => {
       e.stopPropagation();
       closeFloatingMenus();
-      store.update((draft) => {
-        const target = draft.workspaces.find((w) => w.id === ws.id)?.pages.find((p) => p.id === child.id);
-        if (target) {
-          target.parentPageId = null;
-          target.isTemp = false;
-        }
-      });
-      showToast(`已将「${cTitle}」提升为独立主标签`);
+      promoteChildToIndependentTab(ws.id, child.id);
     });
     row.querySelector('.js-child-del').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -2428,8 +2425,12 @@ function bindEvents() {
   });
 
   $('set-start-wallpaper').addEventListener('change', (e) => {
-    store.update((d) => { d.startPageWallpaper = e.target.value; }, { reason: 'tabs-only' });
+    const val = e.target.value;
+    store.update((d) => { d.startPageWallpaper = val; }, { reason: 'tabs-only' });
     startPage?.render();
+    if (val === 'custom' && !store.getState()?.startPageCustomBg) {
+      showToast('请在起始首页右下角「切换壁纸」上传本地图片或粘贴链接');
+    }
   });
 
   $('set-start-prewarm').addEventListener('change', (e) => {
@@ -2499,7 +2500,7 @@ function bindEvents() {
     a.href = url;
     a.download = `panebox-v2-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
     showToast('配置已导出');
   });
   $('btn-import-json').addEventListener('click', () => $('import-file-input').click());
@@ -2579,6 +2580,7 @@ function bindEvents() {
       && !e.target.closest('.children-popover')
       && !e.target.closest('#btn-omnibox')
       && !e.target.closest('#btn-ws-dropdown')
+      && !e.target.closest('#btn-nav-home')
       && !e.target.closest('#btn-more-menu')
       && !e.target.closest('.child-count-btn')) {
       closeFloatingMenus();

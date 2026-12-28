@@ -10,9 +10,6 @@ export const MAX_ARCHIVED_PAGES = 200;
 export const MAX_SNAPSHOTS = 40;
 
 export const REFRESH_PRESETS = Object.freeze([0, 30, 60, 300, 900]); // 关 / 30s / 1m / 5m / 15m
-export const ALIVE_LIMIT_PRESETS = Object.freeze([2, 4, 6, 8, 0]); // 0 表示不限制
-export const IDLE_SLEEP_PRESETS = Object.freeze([0, 5, 10, 20, 30]); // 分钟，0 表示关闭
-export const TEMP_ARCHIVE_PRESETS = Object.freeze([0, 12, 24, 72]); // 小时，0 表示关闭
 
 // 顶栏右侧可自定义展示的快捷工具按钮定义（未勾选的自动收纳到右侧「更多」菜单）
 export const TOOLBAR_ACTION_DEFS = Object.freeze([

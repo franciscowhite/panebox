@@ -8,6 +8,8 @@ const $ = (id) => document.getElementById(id);
 let currentTab = null;
 
 async function init() {
+  const verEl = $('popup-version');
+  if (verEl) verEl.textContent = `v${chrome.runtime.getManifest().version}`;
   $('btn-open-app').innerHTML = `${icon('monitor', 15)}<span>打开纯净容器工作台</span>`;
   $('btn-absorb-current').innerHTML = `${icon('inbox', 13)}<span>吸入当前页</span>`;
   $('btn-absorb-all').innerHTML = `${icon('layers', 13)}<span>吸入全窗口</span>`;

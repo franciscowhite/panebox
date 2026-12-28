@@ -180,9 +180,18 @@ export class IframeManager {
 
   wakePage(pageId) { this.sleepingIds.delete(pageId); }
 
+  _clearRefreshTimer(pageId) {
+    const meta = this.refreshTimers.get(pageId);
+    if (meta) {
+      clearInterval(meta.timerId);
+      this.refreshTimers.delete(pageId);
+    }
+  }
+
   sleepPage(pageId) {
     this.sleepingIds.add(pageId);
     this.loadingIds.delete(pageId);
+    this._clearRefreshTimer(pageId);
     for (const [key, entry] of Array.from(this.pool.entries())) {
       if (entry.pageId === pageId) {
         this._teardownEntry(entry);
@@ -197,6 +206,7 @@ export class IframeManager {
     this.pendingUnloadClicks.delete(pageId);
     this.userInteractions.delete(pageId);
     this.splitCooldownUntil.delete(pageId);
+    this._clearRefreshTimer(pageId);
     for (const [key, entry] of Array.from(this.pool.entries())) {
       if (entry.pageId === pageId) {
         this._teardownEntry(entry);

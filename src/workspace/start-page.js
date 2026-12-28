@@ -407,6 +407,11 @@ export class StartPageView {
     const state = this.store.getState();
     if (!state) return;
 
+    // 若之前选中的筛选空间已被删除，自动安全回退到「全部空间」
+    if (this.filterWsId !== 'ALL' && !state.workspaces.some((w) => w.id === this.filterWsId)) {
+      this.filterWsId = 'ALL';
+    }
+
     this._applyWallpaper(state);
     this._updateClock();
     this.engineSelectEl.value = state.searchEngine || 'bing';

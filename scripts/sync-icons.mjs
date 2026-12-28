@@ -13,13 +13,13 @@ const ICON_NAMES = [
   // 操作与工具栏图标
   'plus', 'search', 'inbox', 'columns-2', 'rows-2',
   'maximize-2', 'minimize-2', 'monitor', 'app-window',
-  'chevron-up', 'chevron-down', 'chevron-right', 'more-horizontal',
+  'chevron-down', 'chevron-right', 'more-horizontal',
   'pin', 'pin-off', 'moon', 'sun', 'refresh-cw', 'external-link',
   'x', 'trash-2', 'archive', 'archive-restore', 'eraser', 'clock',
-  'download', 'upload', 'shield-check', 'shield-off', 'keyboard',
-  'settings-2', 'git-branch', 'corner-down-right', 'zap', 'activity',
+  'download', 'upload',
+  'settings-2', 'git-branch', 'corner-down-right', 'zap',
   'panel-top-close', 'panel-top-open', 'pencil', 'power', 'sliders-horizontal',
-  'check', 'sparkles', 'house', 'image', 'arrow-right', 'bookmark', 'copy', 'link'
+  'check', 'house', 'image', 'arrow-right', 'bookmark', 'copy', 'link'
 ];
 
 const CDN_BASES = [
