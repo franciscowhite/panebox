@@ -982,6 +982,84 @@ function promoteLivePageToHome(wsId, pageId) {
   showToast(`已将「${nextTitle || getHostname(nextUrl)}」设为本标签新主页`);
 }
 
+/**
+ * 将衍生子页直接替换其 L1 根主看板（零刷新保留当前画面，原主看板位置无缝切换为新版看板，其余子页自动继承）
+ */
+function replaceRootWithChild(wsId, childPageId) {
+  const ws = store.getState()?.workspaces.find((w) => w.id === wsId);
+  if (!ws) return;
+  const child = ws.pages.find((p) => p.id === childPageId);
+  if (!child || !child.parentPageId) return;
+
+  const { getRootId } = buildLineageTree(ws.pages);
+  const rootId = getRootId(childPageId);
+  if (!rootId || rootId === childPageId) return;
+
+  const rootTitle = cleanPageTitle(ws.pages.find((p) => p.id === rootId)?.title || '');
+  const childTitle = cleanPageTitle(child.title, getHostname(child.url));
+
+  // 释放旧根主看板 iframe，保留当前子页活着的 iframe 零刷新续用！
+  iframeManager.disposePage(rootId);
+
+  store.update((draft) => {
+    const dws = draft.workspaces.find((w) => w.id === wsId);
+    if (!dws) return;
+    const rootIdx = dws.pages.findIndex((p) => p.id === rootId);
+    const childIdx = dws.pages.findIndex((p) => p.id === childPageId);
+    if (rootIdx < 0 || childIdx < 0) return;
+
+    const rootPage = dws.pages[rootIdx];
+    const promoted = dws.pages[childIdx];
+
+    // 继承原主看板的钉住状态与位置，升格为 L1 独立主看板
+    promoted.parentPageId = null;
+    promoted.isTemp = false;
+    promoted.pinned = Boolean(promoted.pinned || rootPage.pinned);
+
+    // 原本挂在旧根看板下的其他子页全部平滑改挂到新主看板名下
+    for (const p of dws.pages) {
+      if (p.id !== childPageId && p.parentPageId === rootId) {
+        p.parentPageId = childPageId;
+      }
+    }
+
+    // 所有展示旧根看板的窗格切到新主看板
+    for (const pane of collectPanes(dws.layout)) {
+      if (pane.pageId === rootId) {
+        dws.layout = assignPageToPane(dws.layout, pane.id, childPageId);
+      }
+    }
+
+    // 把新主看板放到原根看板的顶栏原位，并移除旧根看板
+    dws.pages.splice(childIdx, 1);
+    const nextRootIdx = dws.pages.findIndex((p) => p.id === rootId);
+    if (nextRootIdx >= 0) {
+      dws.pages.splice(nextRootIdx, 1, promoted);
+    } else {
+      dws.pages.push(promoted);
+    }
+  }, { immediate: true });
+
+  showToast(`已将「${childTitle}」设为新主看板（已替换「${rootTitle}」）`);
+}
+
+function promoteChildToIndependentTab(wsId, childPageId) {
+  const ws = store.getState()?.workspaces.find((w) => w.id === wsId);
+  const child = ws?.pages.find((p) => p.id === childPageId);
+  if (!child) return;
+  const cTitle = cleanPageTitle(child.title, getHostname(child.url));
+
+  store.update((draft) => {
+    const target = draft.workspaces.find((w) => w.id === wsId)?.pages.find((p) => p.id === childPageId);
+    if (target) {
+      target.parentPageId = null;
+      target.isTemp = false;
+    }
+  }, { immediate: true });
+
+  showToast(`已将「${cTitle}」提升为独立主标签`);
+}
+
 function openPageContextMenu(x, y, ws, page) {
   const isSleeping = iframeManager.isSleeping(page.id);
   const live = iframeManager.getLiveNav(page.id);
@@ -990,6 +1068,20 @@ function openPageContextMenu(x, y, ws, page) {
   const items = [
     { iconName: 'copy', label: '复制当前页面链接', onClick: () => copyPageLink(page) }
   ];
+
+  // 右键点击衍生子页胶囊时，支持一键替换原主看板或提升为独立主标签
+  if (page.parentPageId) {
+    items.push({
+      iconName: 'check',
+      label: '设为新主看板（替换原主标签）',
+      onClick: () => replaceRootWithChild(ws.id, page.id)
+    });
+    items.push({
+      iconName: 'pin',
+      label: '提升为独立主标签（保留原主看板）',
+      onClick: () => promoteChildToIndependentTab(ws.id, page.id)
+    });
+  }
 
   if (isDrifted) {
     items.push({
