@@ -930,9 +930,12 @@ function openChildrenPopover(anchorEl, ws, parentPage, descendants, visiblePageI
     const isActive = visiblePageIds.has(child.id);
     const isLive = iframeManager.isAlive(child.id);
     const isUnsaved = iframeManager.hasUnsavedEdit(child.id);
+    const isEditor = iframeManager.isEditorPage(child.id);
     const cTitle = cleanPageTitle(child.title, getHostname(child.url));
     const indentPx = Math.min(depth - 1, 3) * 14;
-    const statusText = isUnsaved ? ' · 编辑中（防休眠）' : (isLive ? ' · 运行中' : ' · 休眠');
+    const statusText = isUnsaved
+      ? ' · 编辑中（防休眠）'
+      : (isEditor && isLive ? ' · 编辑器保活中' : (isLive ? ' · 运行中' : ' · 休眠'));
     const row = document.createElement('div');
     row.className = `child-row ${isActive ? 'active' : ''}`;
     row.style.paddingLeft = `${8 + indentPx}px`;
@@ -2376,9 +2379,15 @@ function bindEvents() {
     const allowNested = data.type === 'OPEN_CHILD'
       || data.type === 'USER_INTERACTED'
       || data.type === 'PAGE_SAVED'
-      || data.type === 'PAGE_UNSAVED_EDIT';
+      || data.type === 'PAGE_UNSAVED_EDIT'
+      || data.type === 'PAGE_EDITOR_MODE';
     const src = iframeManager.findSourceByWindow(e.source, { allowNested });
     const state = store.getState();
+
+    if (data.type === 'PAGE_EDITOR_MODE' && src?.pageId) {
+      iframeManager.markEditorMode(src.pageId, Boolean(data.isEditor));
+      return;
+    }
 
     if (data.type === 'PAGE_UNSAVED_EDIT' && src?.pageId) {
       iframeManager.markUnsavedEdit(src.pageId, Boolean(data.hasUnsaved));

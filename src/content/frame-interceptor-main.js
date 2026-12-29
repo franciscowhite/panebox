@@ -61,6 +61,7 @@
   let lastUserActionAt = 0;
   let lastInteractReportAt = 0;
   let reportedUnsavedEdit = false;
+  let reportedEditorMode = false;
 
   function extractClickedLabel(target) {
     if (!target || typeof target.closest !== 'function') return '';
@@ -70,9 +71,9 @@
   }
 
   const SAVE_ACTION_RE = /^(保存|保存并退出|保存并关闭|保存并返回|保存草稿|发布|保存并发布|提交|确认保存|完成编辑|更新|save|save&exit|publish|submit)$/i;
-  const SEARCH_INPUT_HINT_RE = /(搜索|查找|过滤|筛选|跳至|search|filter|find|keyword|page)/i;
-  const CODE_EDITOR_SELECTOR = '.CodeMirror, .cm-editor, .monaco-editor, .ace_editor, [class*="sql-editor"], [class*="code-editor"]';
-  const EDIT_URL_HINT_RE = /(\/edit(?:\/|$)|\/create(?:\/|$)|\/new(?:\/|$)|\/etl(?:\/|$)|\/model|\/structure|\/sql)/i;
+  const SEARCH_INPUT_HINT_RE = /(搜索|查找|过滤|筛选|跳至|search|filter|find|keyword|pagination)/i;
+  const CODE_EDITOR_SELECTOR = '.CodeMirror, .cm-editor, .monaco-editor, .ace_editor, .ace_text-input, [class*="codemirror" i], [class*="monaco" i], [class*="sql-editor" i], [class*="code-editor" i]';
+  const EDIT_URL_HINT_RE = /(\/edit(?:\/|$)|\/create(?:\/|$)|\/new(?:\/|$)|\/etl(?:\/|$)|\/model(?:\/|$)|\/structure(?:\/|$)|\/sql(?:\/|$))/i;
 
   function isSaveActionTarget(target) {
     if (!target || typeof target.closest !== 'function') return false;
@@ -84,20 +85,24 @@
     return Boolean(compact && compact.length <= 12 && SAVE_ACTION_RE.test(compact));
   }
 
+  function isInsideCodeEditor(target) {
+    if (!target || typeof target.closest !== 'function') return false;
+    return Boolean(target.closest(CODE_EDITOR_SELECTOR));
+  }
+
   function isMeaningfulEditorTarget(target) {
     if (!target || typeof target.closest !== 'function') return false;
-    // 排除搜索栏、筛选框、分页跳转框，避免普通查数误锁内存
+    // 1. SQL / 代码编辑器（CodeMirror / Monaco / Ace 等）最高优先级直接命中，绝不被其他启发式误杀
+    if (isInsideCodeEditor(target)) return true;
+
     const role = (target.getAttribute?.('role') || '').toLowerCase();
     const type = (target.getAttribute?.('type') || '').toLowerCase();
     if (role === 'searchbox' || type === 'search' || type === 'checkbox' || type === 'radio') return false;
 
-    const hint = `${target.getAttribute?.('placeholder') || ''} ${target.getAttribute?.('aria-label') || ''} ${target.className || ''}`;
-    if (SEARCH_INPUT_HINT_RE.test(hint) && !target.closest(CODE_EDITOR_SELECTOR)) return false;
+    const hint = `${target.getAttribute?.('placeholder') || ''} ${target.getAttribute?.('aria-label') || ''}`;
+    if (SEARCH_INPUT_HINT_RE.test(hint)) return false;
 
-    // 1. SQL / 代码编辑器（CodeMirror / Monaco / Ace 等）直接命中
-    if (target.closest(CODE_EDITOR_SELECTOR)) return true;
-
-    // 2. 多行文本框或富文本编辑区
+    // 2. 多行文本框或富文本编辑区（常见于 SQL 框、备注框、表单长文本）
     const tag = (target.tagName || '').toUpperCase();
     if (tag === 'TEXTAREA' || target.isContentEditable) return true;
 
@@ -106,6 +111,25 @@
       return true;
     }
     return false;
+  }
+
+  function detectActiveEditorInDom() {
+    if (EDIT_URL_HINT_RE.test(window.location.href)) return true;
+    if (document.querySelector(CODE_EDITOR_SELECTOR)) return true;
+    const textareas = document.querySelectorAll('textarea');
+    for (const ta of textareas) {
+      const rect = ta.getBoundingClientRect();
+      if (rect.width >= 200 && rect.height >= 80) return true;
+    }
+    return false;
+  }
+
+  function syncEditorModeIfNeeded() {
+    const active = detectActiveEditorInDom();
+    if (active !== reportedEditorMode) {
+      reportedEditorMode = active;
+      postToContainer('PAGE_EDITOR_MODE', { isEditor: active, url: window.location.href });
+    }
   }
 
   function markUnsavedIfNeeded(e) {
@@ -130,6 +154,11 @@
       postToContainer('PAGE_SAVED', { label: lastClickedLabel, url: window.location.href });
     }
 
+    // 每次点进 SQL/模型结构 Tab 后延迟轻量检测 DOM 是否已渲染出编辑器，自动加编辑页防 LRU 保护
+    if (e?.type === 'click') {
+      setTimeout(syncEditorModeIfNeeded, 500);
+    }
+
     // 无论点击发生在顶层面板 iframe 还是内嵌子 iframe（如中国式报表 Pro 弹窗），均向容器上报真实交互凭证
     if (now - lastInteractReportAt > 100) {
       lastInteractReportAt = now;
@@ -143,6 +172,11 @@
   document.addEventListener('pointerdown', recordUserAction, true);
   document.addEventListener('click', recordUserAction, true);
   document.addEventListener('input', markUnsavedIfNeeded, true);
+  document.addEventListener('paste', markUnsavedIfNeeded, true);
+  document.addEventListener('cut', markUnsavedIfNeeded, true);
+  document.addEventListener('focusin', (e) => {
+    if (isInsideCodeEditor(e.target)) syncEditorModeIfNeeded();
+  }, true);
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') recordUserAction(e);
     if (e.isTrusted !== false && e.key === 'Escape') {
@@ -154,13 +188,12 @@
       postToContainer('PAGE_SAVED', { label: 'Ctrl+S', url: window.location.href });
       return;
     }
-    // 补捕不冒泡标准 input 事件的自定义 SQL 编辑器按键修改（触发后立即置位，后续零开销）
-    if (
-      !reportedUnsavedEdit
-      && e.isTrusted !== false
-      && !e.ctrlKey && !e.metaKey && !e.altKey
-      && (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Delete' || e.key === 'Enter')
-    ) {
+    // 捕获编辑器内 Ctrl+V / Ctrl+X / Ctrl+Z / 正常按键修改（不再漏掉粘贴/撤销！）
+    const keyLower = String(e.key || '').toLowerCase();
+    const isEditShortcut = (e.ctrlKey || e.metaKey) && (keyLower === 'v' || keyLower === 'x' || keyLower === 'z' || keyLower === 'y');
+    const isTypingKey = !e.ctrlKey && !e.metaKey && !e.altKey
+      && (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Delete' || e.key === 'Enter' || e.key === 'Tab');
+    if (!reportedUnsavedEdit && e.isTrusted !== false && (isEditShortcut || isTypingKey)) {
       markUnsavedIfNeeded(e);
     }
   }, true);
@@ -538,9 +571,11 @@
       if (next) {
         postToContainer('TITLE_UPDATED', { url: window.location.href, title: next });
       }
+      syncEditorModeIfNeeded();
     };
     setTimeout(probeTitle, 1000);
     setTimeout(probeTitle, 2600);
+    syncEditorModeIfNeeded();
   }
 
   if (document.readyState === 'loading') {

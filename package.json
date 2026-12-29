@@ -1,6 +1,6 @@
 {
   "name": "panebox",
-  "version": "2.2.8",
+  "version": "2.2.9",
   "description": "PaneBox 极简分屏网页容器扩展：支持看板多层子页自动拆分去重、极速默认首页、书签历史搜索、自定义顶栏与自动休眠省内存。",
   "type": "module",
   "private": true,
