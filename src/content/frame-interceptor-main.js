@@ -60,6 +60,7 @@
   let lastClickedLabel = '';
   let lastUserActionAt = 0;
   let lastInteractReportAt = 0;
+  let reportedUnsavedEdit = false;
 
   function extractClickedLabel(target) {
     if (!target || typeof target.closest !== 'function') return '';
@@ -69,6 +70,9 @@
   }
 
   const SAVE_ACTION_RE = /^(保存|保存并退出|保存并关闭|保存并返回|保存草稿|发布|保存并发布|提交|确认保存|完成编辑|更新|save|save&exit|publish|submit)$/i;
+  const SEARCH_INPUT_HINT_RE = /(搜索|查找|过滤|筛选|跳至|search|filter|find|keyword|page)/i;
+  const CODE_EDITOR_SELECTOR = '.CodeMirror, .cm-editor, .monaco-editor, .ace_editor, [class*="sql-editor"], [class*="code-editor"]';
+  const EDIT_URL_HINT_RE = /(\/edit(?:\/|$)|\/create(?:\/|$)|\/new(?:\/|$)|\/etl(?:\/|$)|\/model|\/structure|\/sql)/i;
 
   function isSaveActionTarget(target) {
     if (!target || typeof target.closest !== 'function') return false;
@@ -78,6 +82,38 @@
     // 兼容 Ant Design 两字中文按钮自动插入空格（如 "保 存"、"发 布"）
     const compact = txt.replace(/\s+/g, '');
     return Boolean(compact && compact.length <= 12 && SAVE_ACTION_RE.test(compact));
+  }
+
+  function isMeaningfulEditorTarget(target) {
+    if (!target || typeof target.closest !== 'function') return false;
+    // 排除搜索栏、筛选框、分页跳转框，避免普通查数误锁内存
+    const role = (target.getAttribute?.('role') || '').toLowerCase();
+    const type = (target.getAttribute?.('type') || '').toLowerCase();
+    if (role === 'searchbox' || type === 'search' || type === 'checkbox' || type === 'radio') return false;
+
+    const hint = `${target.getAttribute?.('placeholder') || ''} ${target.getAttribute?.('aria-label') || ''} ${target.className || ''}`;
+    if (SEARCH_INPUT_HINT_RE.test(hint) && !target.closest(CODE_EDITOR_SELECTOR)) return false;
+
+    // 1. SQL / 代码编辑器（CodeMirror / Monaco / Ace 等）直接命中
+    if (target.closest(CODE_EDITOR_SELECTOR)) return true;
+
+    // 2. 多行文本框或富文本编辑区
+    const tag = (target.tagName || '').toUpperCase();
+    if (tag === 'TEXTAREA' || target.isContentEditable) return true;
+
+    // 3. 编辑/建模/新建路由中的文本表单项
+    if (tag === 'INPUT' && (!type || type === 'text' || type === 'number') && EDIT_URL_HINT_RE.test(window.location.href)) {
+      return true;
+    }
+    return false;
+  }
+
+  function markUnsavedIfNeeded(e) {
+    if (reportedUnsavedEdit) return;
+    if (e && e.isTrusted === false) return;
+    if (!isMeaningfulEditorTarget(e?.target)) return;
+    reportedUnsavedEdit = true;
+    postToContainer('PAGE_UNSAVED_EDIT', { hasUnsaved: true, url: window.location.href });
   }
 
   function recordUserAction(e) {
@@ -90,6 +126,7 @@
 
     // 捕获保存/发布按钮点击（仅在 click 时上报，避免 pointerdown 误触取消）
     if (e?.type === 'click' && isSaveActionTarget(e.target)) {
+      reportedUnsavedEdit = false;
       postToContainer('PAGE_SAVED', { label: lastClickedLabel, url: window.location.href });
     }
 
@@ -105,11 +142,26 @@
 
   document.addEventListener('pointerdown', recordUserAction, true);
   document.addEventListener('click', recordUserAction, true);
+  document.addEventListener('input', markUnsavedIfNeeded, true);
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') recordUserAction(e);
+    if (e.isTrusted !== false && e.key === 'Escape') {
+      postToContainer('CLOSE_MENUS', {});
+    }
     // 捕获编辑器常用的 Ctrl+S / Cmd+S 保存快捷键
     if (e.isTrusted !== false && (e.ctrlKey || e.metaKey) && String(e.key).toLowerCase() === 's') {
+      reportedUnsavedEdit = false;
       postToContainer('PAGE_SAVED', { label: 'Ctrl+S', url: window.location.href });
+      return;
+    }
+    // 补捕不冒泡标准 input 事件的自定义 SQL 编辑器按键修改（触发后立即置位，后续零开销）
+    if (
+      !reportedUnsavedEdit
+      && e.isTrusted !== false
+      && !e.ctrlKey && !e.metaKey && !e.altKey
+      && (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Delete' || e.key === 'Enter')
+    ) {
+      markUnsavedIfNeeded(e);
     }
   }, true);
 
@@ -509,6 +561,8 @@
       window.location.href = data.url;
     } else if (data.type === 'SYNC_CONFIG') {
       autoSplitCrossResource = Boolean(data.autoSplitSpaNav);
+    } else if (data.type === 'RESET_UNSAVED_FLAG') {
+      reportedUnsavedEdit = false;
     }
   });
 })();

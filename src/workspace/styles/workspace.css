@@ -541,6 +541,30 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   flex-shrink: 0;
 }
 
+.page-unsaved-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #d97706;
+  box-shadow: 0 0 0 2px rgba(217, 119, 6, 0.22);
+  flex-shrink: 0;
+}
+
+.child-count-btn.has-unsaved {
+  border-color: rgba(217, 119, 6, 0.55);
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+}
+
+body[data-theme="dark"] .child-count-btn.has-unsaved {
+  color: #fbbf24;
+}
+
+.child-row-host.is-unsaved {
+  color: #d97706;
+  font-weight: 500;
+}
+
 /* 父看板下的衍生子页计数胶囊（核心防爆满交互） */
 .child-count-btn {
   height: 18px;

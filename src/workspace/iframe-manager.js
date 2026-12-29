@@ -24,6 +24,7 @@ export class IframeManager {
     this.userInteractions = new Map(); // pageId -> { clickedTitle, fromUrl, ts }
     this.splitCooldownUntil = new Map(); // pageId -> timestamp
     this.dirtyPageIds = new Set(); // 子页执行过保存操作，切回父看板时自动刷新一次以呈现最新内容
+    this.unsavedEditIds = new Set(); // 包含未保存编辑内容（如 SQL 编辑器输入）的页面，豁免一切自动休眠与 LRU 淘汰
     this._rafId = null;
 
     this._bindObservers();
@@ -131,6 +132,7 @@ export class IframeManager {
       for (const [poolKey, entry] of Array.from(this.pool.entries())) {
         if (this.activeKeys.has(poolKey)) continue;
         if (entry.lastActiveAt > cutoff) continue;
+        if (this.unsavedEditIds.has(entry.pageId)) continue;
         const page = this._findPage(state, entry.pageId);
         if (page && (page.pinned || page.refreshSec > 0)) continue;
 
@@ -197,6 +199,7 @@ export class IframeManager {
   sleepPage(pageId) {
     this.sleepingIds.add(pageId);
     this.loadingIds.delete(pageId);
+    this.unsavedEditIds.delete(pageId);
     this._clearRefreshTimer(pageId);
     for (const [key, entry] of Array.from(this.pool.entries())) {
       if (entry.pageId === pageId) {
@@ -204,6 +207,26 @@ export class IframeManager {
         this.pool.delete(key);
       }
     }
+  }
+
+  markUnsavedEdit(pageId, hasUnsaved = true) {
+    if (!pageId) return;
+    const prev = this.unsavedEditIds.has(pageId);
+    if (hasUnsaved) {
+      this.unsavedEditIds.add(pageId);
+    } else {
+      this.unsavedEditIds.delete(pageId);
+      this.sendFrameCommand(pageId, { type: 'RESET_UNSAVED_FLAG' });
+    }
+    if (prev !== hasUnsaved) this.onLifecycleChange();
+  }
+
+  hasUnsavedEdit(pageId) {
+    return Boolean(pageId && this.unsavedEditIds.has(pageId));
+  }
+
+  getUnsavedEditIds() {
+    return new Set(this.unsavedEditIds);
   }
 
   markPageDirty(pageId) {
@@ -223,6 +246,7 @@ export class IframeManager {
     this.userInteractions.delete(pageId);
     this.splitCooldownUntil.delete(pageId);
     this.dirtyPageIds.delete(pageId);
+    this.unsavedEditIds.delete(pageId);
     this._clearRefreshTimer(pageId);
     for (const [key, entry] of Array.from(this.pool.entries())) {
       if (entry.pageId === pageId) {
@@ -235,8 +259,13 @@ export class IframeManager {
   sleepAllBackground(state) {
     const visiblePageIds = this.getVisiblePageIds();
     let slept = 0;
+    let protectedCount = 0;
     for (const [key, entry] of Array.from(this.pool.entries())) {
       if (visiblePageIds.has(entry.pageId)) continue;
+      if (this.unsavedEditIds.has(entry.pageId)) {
+        protectedCount += 1;
+        continue;
+      }
       const pageMeta = this._findPage(state, entry.pageId);
       if (pageMeta?.pinned) continue;
       this._teardownEntry(entry);
@@ -247,11 +276,12 @@ export class IframeManager {
     }
     this.syncRefreshTimers(state);
     this.onLifecycleChange();
-    return slept;
+    return { slept, protectedCount };
   }
 
   reloadPage(pageId) {
     let hit = false;
+    this.unsavedEditIds.delete(pageId);
     for (const entry of this.pool.values()) {
       if (entry.pageId === pageId) {
         hit = true;
@@ -579,6 +609,7 @@ export class IframeManager {
     const candidates = aliveEntries
       .filter(([poolKey, entry]) => {
         if (this.activeKeys.has(poolKey)) return false;
+        if (this.unsavedEditIds.has(entry.pageId)) return false;
         const page = this._findPage(state, entry.pageId);
         if (!page) return true;
         if (page.pinned || page.refreshSec > 0) return false;

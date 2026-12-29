@@ -115,6 +115,15 @@ test('archiveTempPages 隔夜自动归档过期临时页且保护常驻钉住页
   assert.equal(next.workspaces[0].pages.length, 3);
   assert.equal(next.archivedPages.length, 1);
   assert.equal(next.archivedPages[0].title, '旧临时数据源');
+
+  // 处于未保存编辑保护中的临时页（传入 excludePageIds）即使手动全量清理也绝不被误删
+  const { state: keptUnsaved, archivedCount: cnt2 } = archiveTempPages(base, {
+    maxAgeMs: 0,
+    excludePageIds: new Set(['tmp_old']),
+    now
+  });
+  assert.equal(cnt2, 1);
+  assert.equal(keptUnsaved.workspaces[0].pages.some((p) => p.id === 'tmp_old'), true);
 });
 
 test('archiveWorkspaceAsSnapshot 与 restoreSnapshotToWorkspace 完整封存并复活专题', () => {

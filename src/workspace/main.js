@@ -96,6 +96,15 @@ let omnibox = null;
 let startPage = null;
 let isStartPageVisible = false;
 let prewarmTimer = null;
+let activeChildrenPopoverRootId = null;
+
+function hasOpenFloatingMenu() {
+  return !ctxMenuEl.classList.contains('hidden')
+    || !moreDropdownEl.classList.contains('hidden')
+    || !wsDropdownEl.classList.contains('hidden')
+    || !childrenPopoverEl.classList.contains('hidden')
+    || Boolean(omnibox?.isOpen);
+}
 
 function showToast(msg) {
   const el = $('toast');
@@ -110,8 +119,18 @@ function closeFloatingMenus() {
   moreDropdownEl.classList.add('hidden');
   wsDropdownEl.classList.add('hidden');
   childrenPopoverEl.classList.add('hidden');
+  activeChildrenPopoverRootId = null;
   omnibox?.close();
   appEl.classList.remove('bar-pinned-open');
+}
+
+function formatSleepBackgroundToast({ slept, protectedCount }) {
+  if (slept > 0 && protectedCount > 0) {
+    return `已休眠 ${slept} 个后台页（自动保护 ${protectedCount} 个未保存编辑页）`;
+  }
+  if (slept > 0) return `已休眠 ${slept} 个后台页面并释放内存`;
+  if (protectedCount > 0) return `已跳过 ${protectedCount} 个未保存编辑页，暂无其他可休眠页面`;
+  return '暂无可休眠的后台页面';
 }
 
 function formatShortTime(ts) {
@@ -248,10 +267,7 @@ function getToolbarActionDescriptor(actionId) {
         iconName: 'power',
         label: '休眠全部后台页面（立省内存）',
         title: '休眠全部后台页面以释放内存',
-        onClick: () => {
-          const cnt = iframeManager.sleepAllBackground(store.getState());
-          showToast(cnt > 0 ? `已休眠 ${cnt} 个后台页面并释放内存` : '暂无可休眠的后台页面');
-        }
+        onClick: () => showToast(formatSleepBackgroundToast(iframeManager.sleepAllBackground(store.getState())))
       };
     case 'archive':
       return {
@@ -619,6 +635,8 @@ function renderPageStrip() {
     const isSleeping = iframeManager.isSleeping(page.id);
     const isLoading = iframeManager.isLoading(page.id) || descendants.some((d) => iframeManager.isLoading(d.page.id));
     const isLive = iframeManager.isAlive(page.id);
+    const hasUnsaved = iframeManager.hasUnsavedEdit(page.id);
+    const hasChildUnsaved = descendants.some((d) => iframeManager.hasUnsavedEdit(d.page.id));
     const inView = visiblePageIds.has(page.id);
     const cleanTitle = cleanPageTitle(page.title, getHostname(page.url));
 
@@ -632,7 +650,7 @@ function renderPageStrip() {
     ].filter(Boolean).join(' ');
     tab.draggable = true;
     tab.dataset.pageId = page.id;
-    tab.title = `${cleanTitle}\n${page.url}${descendants.length ? `\n含 ${descendants.length} 个衍生子页（点击本标签随时回到主看板）` : ''}`;
+    tab.title = `${cleanTitle}\n${page.url}${hasUnsaved ? '\n含未保存编辑（已自动锁定防休眠）' : ''}${descendants.length ? `\n含 ${descendants.length} 个衍生子页` : ''}`;
 
     const firstChar = (cleanTitle || 'W').slice(0, 1).toUpperCase();
     let leadingHtml = '';
@@ -644,12 +662,21 @@ function renderPageStrip() {
       leadingHtml = `<span class="page-favicon-fallback">${escapeHtml(firstChar)}</span>`;
     }
 
+    let statusDotHtml = '';
+    if (!isLoading) {
+      if (hasUnsaved) {
+        statusDotHtml = '<span class="page-unsaved-dot" title="含未保存编辑，已自动锁定防休眠"></span>';
+      } else if (isLive) {
+        statusDotHtml = '<span class="page-live-dot" title="后台保活中"></span>';
+      }
+    }
+
     tab.innerHTML = `
       ${leadingHtml}
       ${page.pinned ? icon('pin', 11, 'page-pin-icon') : ''}
       <span class="page-tab-title">${escapeHtml(cleanTitle)}</span>
-      ${descendants.length > 0 ? `<button type="button" class="child-count-btn" title="展开 ${descendants.length} 个多层衍生数据源/ETL">${icon('git-branch', 10)}<span>${descendants.length}</span></button>` : ''}
-      ${isLive && !isLoading ? '<span class="page-live-dot" title="后台保活中"></span>' : ''}
+      ${descendants.length > 0 ? `<button type="button" class="child-count-btn ${hasChildUnsaved ? 'has-unsaved' : ''}" title="${hasChildUnsaved ? '含未保存编辑子页（已锁定防休眠），点击展开/收起' : `点击展开/收起 ${descendants.length} 个衍生子页`}">${icon('git-branch', 10)}<span>${descendants.length}</span></button>` : ''}
+      ${statusDotHtml}
       <button type="button" class="page-tab-close" title="移除页面">${icon('x', 11)}</button>
     `;
 
@@ -743,14 +770,16 @@ function renderPageStrip() {
         const fallbackParentId = crumb.parentPageId || page.id;
 
         const childTab = document.createElement('div');
+        const crumbUnsaved = iframeManager.hasUnsavedEdit(crumb.id);
         childTab.className = `active-child-tab ${isCurrent ? 'current' : 'ancestor'}`;
         childTab.draggable = true;
         childTab.title = isCurrent
-          ? `L${crumbIdx + 2} 当前子页：${crumbTitle}\n${crumb.url}\n拖到右边缘可分屏对照`
-          : `L${crumbIdx + 2} 上一级：${crumbTitle}\n点击返回此层`;
+          ? `L${crumbIdx + 2} 当前子页：${crumbTitle}${crumbUnsaved ? '（含未保存编辑，已防休眠）' : ''}\n${crumb.url}\n点击展开/收起血缘列表，拖到右边缘可分屏`
+          : `L${crumbIdx + 2} 上一级：${crumbTitle}${crumbUnsaved ? '（含未保存编辑，已防休眠）' : ''}\n点击返回此层`;
         childTab.innerHTML = `
           ${icon(crumbIdx === 0 ? 'corner-down-right' : 'chevron-right', 12)}
           <span class="page-tab-title">${escapeHtml(crumbTitle)}</span>
+          ${crumbUnsaved ? '<span class="page-unsaved-dot" title="含未保存编辑，已自动锁定防休眠"></span>' : ''}
           ${isCurrent ? `<button type="button" class="active-child-close" title="关闭并返回上一层">${icon('x', 11)}</button>` : ''}
         `;
 
@@ -768,6 +797,7 @@ function renderPageStrip() {
             return;
           }
           if (isCurrent) {
+            e.stopPropagation();
             openChildrenPopover(childTab, ws, page, descendants, visiblePageIds);
           } else {
             openPageInWorkspace(ws.id, crumb.id);
@@ -786,7 +816,11 @@ function renderPageStrip() {
 }
 
 function openChildrenPopover(anchorEl, ws, parentPage, descendants, visiblePageIds) {
+  // 再次点击同一看板的触发按钮或当前子页胶囊时直接收起（Toggle 交互）
+  const wasSameOpen = !childrenPopoverEl.classList.contains('hidden') && activeChildrenPopoverRootId === parentPage.id;
   closeFloatingMenus();
+  if (wasSameOpen) return;
+  activeChildrenPopoverRootId = parentPage.id;
   const rect = anchorEl.getBoundingClientRect();
   childrenPopoverEl.style.left = `${Math.max(10, Math.min(rect.left - 80, window.innerWidth - 352))}px`;
 
@@ -814,13 +848,20 @@ function openChildrenPopover(anchorEl, ws, parentPage, descendants, visiblePageI
   childrenPopoverEl.querySelector('.js-clean-children').addEventListener('click', () => {
     closeFloatingMenus();
     const descIds = new Set(descendants.map((d) => d.page.id));
+    const unsavedSet = iframeManager.getUnsavedEditIds();
     let cleaned = 0;
+    let skippedUnsaved = 0;
     store.update((draft) => {
       const targetWs = draft.workspaces.find((w) => w.id === ws.id);
       if (!targetWs) return;
       const keep = [];
       for (const p of targetWs.pages) {
         if (descIds.has(p.id) && !p.pinned) {
+          if (unsavedSet.has(p.id)) {
+            skippedUnsaved += 1;
+            keep.push(p);
+            continue;
+          }
           iframeManager.disposePage(p.id);
           targetWs.layout = clearPageFromLayout(targetWs.layout, p.id);
           const arcKey = dedupKey(p.url);
@@ -846,7 +887,15 @@ function openChildrenPopover(anchorEl, ws, parentPage, descendants, visiblePageI
         targetWs.layout = assignPageToPane(targetWs.layout, activePane.id, parentPage.id);
       }
     });
-    showToast(cleaned > 0 ? `已归档清理 ${cleaned} 个衍生子页` : '没有可清理的未钉住子页');
+    if (cleaned > 0 && skippedUnsaved > 0) {
+      showToast(`已清理 ${cleaned} 个子页（跳过 ${skippedUnsaved} 个未保存编辑页）`);
+    } else if (cleaned > 0) {
+      showToast(`已归档清理 ${cleaned} 个衍生子页`);
+    } else if (skippedUnsaved > 0) {
+      showToast(`已保护 ${skippedUnsaved} 个未保存编辑页，未执行清理`);
+    } else {
+      showToast('没有可清理的未钉住子页');
+    }
   });
 
   const listEl = childrenPopoverEl.querySelector('.children-pop-list');
@@ -880,8 +929,10 @@ function openChildrenPopover(anchorEl, ws, parentPage, descendants, visiblePageI
   for (const { page: child, depth } of descendants) {
     const isActive = visiblePageIds.has(child.id);
     const isLive = iframeManager.isAlive(child.id);
+    const isUnsaved = iframeManager.hasUnsavedEdit(child.id);
     const cTitle = cleanPageTitle(child.title, getHostname(child.url));
     const indentPx = Math.min(depth - 1, 3) * 14;
+    const statusText = isUnsaved ? ' · 编辑中（防休眠）' : (isLive ? ' · 运行中' : ' · 休眠');
     const row = document.createElement('div');
     row.className = `child-row ${isActive ? 'active' : ''}`;
     row.style.paddingLeft = `${8 + indentPx}px`;
@@ -889,7 +940,7 @@ function openChildrenPopover(anchorEl, ws, parentPage, descendants, visiblePageI
       ${icon('corner-down-right', 13)}
       <div class="child-row-info">
         <div class="child-row-title" title="${escapeHtml(cTitle)}"><span class="level-tag subtle">L${depth + 1}</span>${escapeHtml(cTitle)}</div>
-        <div class="child-row-host">${escapeHtml(getHostname(child.url))}${isLive ? ' · 运行中' : ' · 休眠'}</div>
+        <div class="child-row-host ${isUnsaved ? 'is-unsaved' : ''}">${escapeHtml(getHostname(child.url))}${statusText}</div>
       </div>
       <div class="child-row-actions">
         <button type="button" class="pane-btn js-child-split" title="在右侧分屏对照打开">${icon('columns-2', 13)}</button>
@@ -1061,12 +1112,24 @@ function promoteChildToIndependentTab(wsId, childPageId) {
 
 function openPageContextMenu(x, y, ws, page) {
   const isSleeping = iframeManager.isSleeping(page.id);
+  const isUnsaved = iframeManager.hasUnsavedEdit(page.id);
   const live = iframeManager.getLiveNav(page.id);
   const isDrifted = Boolean(live?.url && extractResourceIdentity(live.url) !== extractResourceIdentity(page.url));
 
   const items = [
     { iconName: 'copy', label: '复制当前页面链接', onClick: () => copyPageLink(page) }
   ];
+
+  if (isUnsaved) {
+    items.push({
+      iconName: 'check',
+      label: '解除未保存编辑锁定（允许休眠）',
+      onClick: () => {
+        iframeManager.markUnsavedEdit(page.id, false);
+        showToast('已解除该页的防休眠编辑锁');
+      }
+    });
+  }
 
   // 右键点击衍生子页胶囊时，支持一键替换原主看板或提升为独立主标签
   if (page.parentPageId) {
@@ -1716,9 +1779,15 @@ function makePaneIconBtn(iconName, title, onClick, extraClass = '') {
   return btn;
 }
 
-function deletePage(pageId, fallbackPageId = null) {
+function deletePage(pageId, fallbackPageId = null, options = {}) {
+  const { force = false } = options;
   const ws = store.getActiveWorkspace();
   if (!ws) return;
+  if (!force && iframeManager.hasUnsavedEdit(pageId)) {
+    const target = ws.pages.find((p) => p.id === pageId);
+    const title = cleanPageTitle(target?.title || '此页面');
+    if (!confirm(`「${title}」包含未保存的编辑内容，确定关闭并放弃修改吗？`)) return;
+  }
   iframeManager.disposePage(pageId);
   store.update((draft) => {
     const dws = draft.workspaces.find((w) => w.id === ws.id);
@@ -1773,14 +1842,17 @@ function deleteWorkspace(wsId) {
 }
 
 function cleanTemporaryPages(scopeWorkspaceId = null) {
+  const unsavedIds = iframeManager.getUnsavedEditIds();
   const { state: nextState, archivedCount } = archiveTempPages(store.getState(), {
     workspaceId: scopeWorkspaceId,
     maxAgeMs: 0,
-    excludePageIds: new Set()
+    excludePageIds: unsavedIds
   });
 
   if (archivedCount === 0) {
-    showToast('当前没有可清理的临时衍生页');
+    showToast(unsavedIds.size > 0
+      ? `已跳过 ${unsavedIds.size} 个未保存编辑页，暂无其他可清理临时页`
+      : '当前没有可清理的临时衍生页');
     return;
   }
 
@@ -1792,7 +1864,9 @@ function cleanTemporaryPages(scopeWorkspaceId = null) {
 
   lastLayoutSignature = '';
   store.replaceState(nextState);
-  showToast(`已归档清理 ${archivedCount} 个临时衍生页`);
+  showToast(unsavedIds.size > 0
+    ? `已清理 ${archivedCount} 个临时页（自动保留未保存编辑页）`
+    : `已归档清理 ${archivedCount} 个临时衍生页`);
 }
 
 function runAutoArchiveExpiredTempPages() {
@@ -1800,9 +1874,14 @@ function runAutoArchiveExpiredTempPages() {
   const hours = Number(state?.autoArchiveTempHours) || 0;
   if (hours <= 0) return;
 
+  const protectedIds = new Set([
+    ...iframeManager.getVisiblePageIds(),
+    ...iframeManager.getUnsavedEditIds()
+  ]);
+
   const { state: nextState, archivedCount } = archiveTempPages(state, {
     maxAgeMs: hours * 3600 * 1000,
-    excludePageIds: iframeManager.getVisiblePageIds()
+    excludePageIds: protectedIds
   });
 
   if (archivedCount > 0) {
@@ -1844,7 +1923,7 @@ function autoSplitFromSourcePage(sourcePage, sourceWs, targetUrl, preferredTitle
       iframeManager.clearInteraction(sourcePage.id);
       const shouldCloseTempEditor = sourcePage.isTemp && !sourcePage.pinned;
       if (shouldCloseTempEditor) {
-        deletePage(sourcePage.id, matchedAncestor.id);
+        deletePage(sourcePage.id, matchedAncestor.id, { force: true });
       } else {
         openPageInWorkspace(sourceWs.id, matchedAncestor.id);
       }
@@ -2287,13 +2366,27 @@ function bindEvents() {
     const data = e.data;
     if (!data || data.__panebox !== 'PANEBOX_FRAME_BRIDGE_V2') return;
 
-    // 用户主动新开外链 OPEN_CHILD、真实点击手势 USER_INTERACTED 及保存事件 PAGE_SAVED 允许从嵌套子 iframe 向上归属父看板；
+    if (data.type === 'CLOSE_MENUS') {
+      if (hasOpenFloatingMenu()) closeFloatingMenus();
+      return;
+    }
+
+    // 用户主动新开外链、点击手势、保存/编辑事件允许从嵌套子 iframe 向上归属父看板；
     // 所有路由变更/加载完成/标题更新事件仍严格限定为顶层面板 iframe，彻底杜绝客服机器人等内嵌挂件误拆！
-    const allowNested = data.type === 'OPEN_CHILD' || data.type === 'USER_INTERACTED' || data.type === 'PAGE_SAVED';
+    const allowNested = data.type === 'OPEN_CHILD'
+      || data.type === 'USER_INTERACTED'
+      || data.type === 'PAGE_SAVED'
+      || data.type === 'PAGE_UNSAVED_EDIT';
     const src = iframeManager.findSourceByWindow(e.source, { allowNested });
     const state = store.getState();
 
+    if (data.type === 'PAGE_UNSAVED_EDIT' && src?.pageId) {
+      iframeManager.markUnsavedEdit(src.pageId, Boolean(data.hasUnsaved));
+      return;
+    }
+
     if (data.type === 'PAGE_SAVED' && src?.pageId) {
+      iframeManager.markUnsavedEdit(src.pageId, false);
       const found = store.findPageById(src.pageId);
       if (found) {
         // 沿血缘链向上标记所有祖先父页面为「待刷新」，切回任一父看板时自动刷新一次展示最新保存结果！
@@ -2309,11 +2402,15 @@ function bindEvents() {
       return;
     }
 
-    if (data.type === 'USER_INTERACTED' && src?.pageId) {
-      iframeManager.recordUserInteraction(src.pageId, {
-        clickedTitle: data.clickedTitle || '',
-        fromUrl: data.fromUrl || ''
-      });
+    if (data.type === 'USER_INTERACTED') {
+      // 无遮罩零拦截关闭浮层：用户点击下方 iframe 空白或按钮时，点击直接穿透生效，同时瞬间收起顶栏浮层
+      if (hasOpenFloatingMenu()) closeFloatingMenus();
+      if (src?.pageId) {
+        iframeManager.recordUserInteraction(src.pageId, {
+          clickedTitle: data.clickedTitle || '',
+          fromUrl: data.fromUrl || ''
+        });
+      }
       return;
     }
 
@@ -2416,6 +2513,7 @@ function bindEvents() {
 
     if (data.type === 'NAV_READY' && src?.pageId && data.url) {
       iframeManager.markFrameReady(src.pageId);
+      iframeManager.markUnsavedEdit(src.pageId, false);
       iframeManager.updateLiveNav(src.pageId, data.url, data.title || '');
       const found = store.findPageById(src.pageId);
 
@@ -2518,9 +2616,9 @@ function bindEvents() {
   });
 
   $('btn-sleep-bg-now').addEventListener('click', () => {
-    const cnt = iframeManager.sleepAllBackground(store.getState());
+    const res = iframeManager.sleepAllBackground(store.getState());
     refreshSettingsMetrics();
-    showToast(cnt > 0 ? `已休眠 ${cnt} 个后台页面` : '暂无可休眠的后台页面');
+    showToast(formatSleepBackgroundToast(res));
   });
 
   $('btn-clean-temp-now').addEventListener('click', () => {
@@ -2661,9 +2759,20 @@ function bindEvents() {
       && !e.target.closest('#btn-ws-dropdown')
       && !e.target.closest('#btn-nav-home')
       && !e.target.closest('#btn-more-menu')
+      && !e.target.closest('.active-child-tab.current')
       && !e.target.closest('.child-count-btn')) {
       closeFloatingMenus();
     }
+  });
+
+  // 无遮罩兜底：当焦点从顶栏浮层切进任意跨域 iframe（含未注入脚本的页面）或其他窗口时自动收起浮层
+  // 排除原生 <select>（如切换 Omnibox 搜索引擎下拉框）避免误关
+  window.addEventListener('blur', () => {
+    setTimeout(() => {
+      if (hasOpenFloatingMenu() && document.activeElement?.tagName !== 'SELECT') {
+        closeFloatingMenus();
+      }
+    }, 0);
   });
 
   document.querySelectorAll('.modal-close').forEach((btn) => {
@@ -2711,6 +2820,11 @@ function bindEvents() {
  */
 function mergeDuplicatePageInto(dupPageId, keepPageId, wsId, betterTitle = '') {
   if (!dupPageId || !keepPageId || dupPageId === keepPageId) return;
+  // 若待销毁的重复页正有未保存编辑，反转为保留编辑页，绝不丢稿！
+  if (iframeManager.hasUnsavedEdit(dupPageId) && !iframeManager.hasUnsavedEdit(keepPageId)) {
+    return mergeDuplicatePageInto(keepPageId, dupPageId, wsId, betterTitle);
+  }
+  if (iframeManager.hasUnsavedEdit(dupPageId)) return;
   iframeManager.disposePage(dupPageId);
   iframeManager.wakePage(keepPageId);
 
@@ -2885,8 +2999,7 @@ async function bootstrap() {
       },
       reviveArchivedPage: (arc) => addPageToActiveWorkspace(arc.url, arc.title, null, 'center', arc.favIconUrl),
       sleepAllBackground: () => {
-        const cnt = iframeManager.sleepAllBackground(store.getState());
-        showToast(cnt > 0 ? `已休眠 ${cnt} 个后台页面` : '暂无可休眠的后台页面');
+        showToast(formatSleepBackgroundToast(iframeManager.sleepAllBackground(store.getState())));
       },
       toggleStartPage: () => (isStartPageVisible ? leaveStartPage() : enterStartPage()),
       toggleFullscreen: () => toggleFullscreen(),
